@@ -22,7 +22,7 @@ class AgentService:
     ):
         self.llm_manager = llm_manager
 
-        self.conversation_store = ConversationStore(max_turns=12)
+        self.conversation_store = ConversationStore(max_turns=0)
         self.system_prompt = SYSTEM_PROMPT
         self.guard = GenerationGuard()
 
@@ -96,20 +96,18 @@ class AgentService:
     def bind_chat_window(self, chat_window):
         if chat_window is None:
             return
-
         if self.docs_uploader is None:
             self.docs_uploader = getattr(chat_window, "doc_uploader", None)
-
         cw_vm = getattr(chat_window, "vm", None)
         if cw_vm is not None:
-            cw_processor = getattr(cw_vm, "msg_processor", None)
-            if cw_processor is not None and cw_processor is not self.message_processor:
-                self.message_processor = cw_processor
-
+            if self.message_processor is None:
+                self.message_processor = getattr(cw_vm, "msg_processor", None)
+            elif getattr(cw_vm, "msg_processor", None) is not self.message_processor:
+                cw_vm.msg_processor = self.message_processor
         if self.message_processor is not None and self.docs_uploader is not None:
             if getattr(self.message_processor, "uploader", None) is not self.docs_uploader:
                 self.message_processor.uploader = self.docs_uploader
-                
+            
     # ==================== 文件上传轮询 ====================
     def poll(self):
         now = time.time()
@@ -127,7 +125,7 @@ class AgentService:
             msg = self._format_upload_success_message(attachments)
             self._notify(msg)
             if self.message_processor is not None:
-                self.message_processor.last_exportable = None
+                self.message_processor.invalidate_exports("new_upload")
                 self.message_processor.cache_attachments(attachments)
 
         if errors:
@@ -152,31 +150,22 @@ class AgentService:
     def handle_user_message(self, user_msg: str) -> str:
         if not user_msg:
             return ""
-
         self.poll()
-
+        processor = self.message_processor
+        if processor is None:
+            return self._fallback_reply(user_msg)
+        file_nos = []
+        if hasattr(processor, "cache_pool"):
+            file_nos = processor.cache_pool.resolve_file_nos(user_msg)
+        reply = processor.get_reply(user_msg, file_nos=file_nos)
         uploader = self._get_active_uploader()
         if uploader:
             try:
                 uploader.on_turn_finished()
             except Exception:
                 pass
-
-        processor = self.message_processor
-        if processor is None:
-            return self._fallback_reply(user_msg)
-
-        file_nos = []
-        if hasattr(processor, "cache_pool"):
-            file_nos = processor.cache_pool.resolve_file_nos(user_msg)
-
-        reply = processor.get_reply(user_msg, file_nos=file_nos)
-
-        if processor and hasattr(processor, "cache_pool"):
-            processor.cache_pool.tick()
-
         return reply or "（模型没有生成有效回复）"
-
+    
     # ==================== 清理 ====================
     def clear_for_reload(self):
         self.conversation_store.clear()
@@ -191,8 +180,7 @@ class AgentService:
 
         if self.message_processor:
             try:
-                self.message_processor.clear_cache()
-                self.message_processor.force_clear_cache()
+                self.message_processor.reset_session_state()
             except Exception as e:
                 print(f"[AgentService] 清理 message_processor 失败: {e}")
 
@@ -209,7 +197,6 @@ class AgentService:
 
         if self.message_processor:
             try:
-                self.message_processor.clear_cache()
-                self.message_processor.force_clear_cache()
+                self.message_processor.reset_session_state()
             except Exception:
                 pass

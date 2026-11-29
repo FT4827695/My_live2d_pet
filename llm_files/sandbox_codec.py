@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 import math
+import io
+import base64
 
 try:
     import pandas as pd
@@ -9,10 +11,14 @@ try:
     import numpy as np
 except Exception:
     np = None
+try:
+    from PIL import Image
+except Exception:
+    Image = None
 
 PD_MARKER = "__sandbox_pd__"
+PIL_MARKER = "__sandbox_pil_image__"
 MAX_DEPTH = 6
-
 
 def json_safe(v, depth=0):
     if pd is None or np is None:
@@ -151,6 +157,18 @@ def decode_table(enc):
 def encode_result(obj, depth=0):
     if obj is None:
         return None
+    if Image is not None and isinstance(obj, Image.Image):
+        buf = io.BytesIO()
+        obj.save(buf, format="PNG")
+        b64_data = base64.b64encode(buf.getvalue()).decode("utf-8")
+        return {
+            PIL_MARKER: True,
+            "format": "PNG",
+            "width": obj.width,
+            "height": obj.height,
+            "data_b64": b64_data
+        }
+
     if pd is not None and isinstance(obj, (pd.DataFrame, pd.Series)):
         enc = encode_table(obj)
         if enc is not None:
@@ -165,7 +183,6 @@ def encode_result(obj, depth=0):
         return [encode_result(v, depth + 1) for v in obj]
     return json_safe(obj)
 
-
 def decode_result(obj, depth=0):
     if depth > MAX_DEPTH:
         return obj
@@ -173,6 +190,15 @@ def decode_result(obj, depth=0):
         if obj.get(PD_MARKER) in ("dataframe", "series"):
             t = decode_table(obj)
             return t if t is not None else obj
+        # PIL Image 反序列化
+        if obj.get(PIL_MARKER):
+            if Image is None:
+                return obj
+            import base64
+            raw_bytes = base64.b64decode(obj["data_b64"])
+            img = Image.open(io.BytesIO(raw_bytes))
+            return img
+
         return {k: decode_result(v, depth + 1) for k, v in obj.items()}
     if isinstance(obj, list):
         return [decode_result(v, depth + 1) for v in obj]

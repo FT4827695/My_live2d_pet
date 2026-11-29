@@ -41,8 +41,8 @@ FIELD_DEFS: List[Tuple[str, str, str, str, Dict[str, Any]]] = [
      {"options": BATCH_SIZE_OPTIONS_FULL, "default": 512}),
     ("kv_cache", "KV Cache", "load", "enum",
      {"options": KV_CACHE_OPTIONS_FULL, "default": "q8_0"}),
-    ("vram_extra_mb", "显存调整", "load", "int",
-     {"min": 0, "max": 4096, "default": 0, "suffix": " MB"}),
+    ("vram_extra_mb", "显存微调", "load", "int",
+     {"min": -2048, "max": 4096, "default": 0, "suffix": " MB"}),
     ("mtp", "MTP", "load", "enum",
      {"options": MTP_OPTIONS_FULL, "default": 0}),
     # ---- 采样 ----

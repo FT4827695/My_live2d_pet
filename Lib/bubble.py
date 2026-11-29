@@ -10,6 +10,24 @@ import OpenGL.GL as gl
 
 from PIL import Image, ImageDraw, ImageFont
 
+def resolve_bubble_duration(text, duration=None):
+    if duration is not None:
+        try:
+            return max(0.5, float(duration))
+        except Exception:
+            pass
+    try:
+        lo = float(os.environ.get("PET_BUBBLE_MIN_SECONDS", "3.0"))
+    except Exception:
+        lo = 3.0
+    try:
+        hi = float(os.environ.get("PET_BUBBLE_MAX_SECONDS", "6.0"))
+    except Exception:
+        hi = 6.0
+    lo = max(0.5, lo)
+    hi = max(lo, hi)
+    n = len(text or "")
+    return max(lo, min(hi, 2.0 + n * 0.2))
 
 class BubbleRenderer:
     # ===== 4K 基准参数 =====
@@ -399,8 +417,7 @@ class BubbleRenderer:
 
             max_width = max(10, min(scaled_max_width, available))
 
-        if duration is None:
-            duration = min(5.0, 2.0 + len(text) * 0.2)
+        duration = resolve_bubble_duration(text, duration)
 
         if self.texture is not None:
             gl.glDeleteTextures([self.texture])

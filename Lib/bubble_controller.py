@@ -8,6 +8,9 @@ bubble_controller.py
 """
 
 import threading
+import time
+from collections import deque
+from bubble import BubbleRenderer, resolve_bubble_duration
 
 from bubble import BubbleRenderer
 from display_config import (
@@ -37,10 +40,11 @@ class BubbleController:
         self.x_offset = BASE_BUBBLE_X_OFFSET
         self.y_offset = BASE_BUBBLE_Y_OFFSET
 
-        self._pending_text = None
+        self._pending = deque(maxlen=3)
         self._lock = threading.Lock()
         self._owner_thread = threading.current_thread()
-
+        self._busy_until = 0.0
+        
     # ==================== 参数同步 ====================
 
     def update_metrics(
@@ -72,38 +76,46 @@ class BubbleController:
 
     # ==================== 显示 ====================
 
-    def show(self, text, duration=None, vertical_shift=0):
+    PENDING_TTL = 8.0
+
+    def show(self, text, duration=None, vertical_shift=0, protect=False):
         if not text:
             return
         if threading.current_thread() is not self._owner_thread:
             self.queue(text)
             return
-
+        dur = resolve_bubble_duration(text, duration)
         self.renderer.show(
             text,
             win_width=self.win_width,
-            duration=duration,
+            duration=dur,
             font_paths=self.font_paths,
             y_offset=self.y_offset,
             x_offset=self.x_offset,
             vertical_shift=vertical_shift
         )
+        self._busy_until = time.time() + dur
 
     def queue(self, text):
+        if not text:
+            return
         with self._lock:
-            self._pending_text = text
+            self._pending.append((text, time.time()))
 
     def process_pending(self):
-        text = None
-
+        now = time.time()
+        if now < self._busy_until:
+            return
+        item = None
         with self._lock:
-            if self._pending_text:
-                text = self._pending_text
-                self._pending_text = None
-
-        if text:
-            self.show(text)
-
+            while self._pending:
+                text, ts = self._pending.popleft()
+                if now - ts <= self.PENDING_TTL:
+                    item = text
+                    break
+        if item:
+            self.show(item)
+            
     # ==================== 绘制 ====================
 
     def draw(self):

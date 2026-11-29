@@ -5,7 +5,7 @@ from builtins import __build_class__ as _build_class
 
 _ALLOWED_MODULES = {
     "pandas", "numpy", "math", "re", "json",
-    "datetime", "collections", "itertools", "statistics",
+    "datetime", "collections", "itertools", "statistics", "PIL",
 }
 
 

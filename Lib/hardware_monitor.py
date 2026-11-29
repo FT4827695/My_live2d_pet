@@ -27,6 +27,11 @@ class HardwareMonitor:
         self._gpu_fail_count = 0
         self._gpu_skip_until = 0
 
+        # CPU 连续满载报警
+        self._cpu_full_count = 0
+        self._cpu_full_need = 2
+        self._cpu_full_threshold = 99.0
+
     def start(self):
         # 预热 cpu_percent，第一次调用总是返回 0
         psutil.cpu_percent(interval=None)
@@ -39,28 +44,30 @@ class HardwareMonitor:
 
     def _loop(self):
         global GPUtil
-
-        # 延迟导入 GPUtil
         if GPUtil is None:
             try:
                 import GPUtil as _g
                 GPUtil = _g
             except ImportError:
-                GPUtil = False  # 标记为不可用
+                GPUtil = False
 
         while not self._stop_event.is_set():
-            # ---------- CPU / 内存 ----------
             try:
                 cpu = psutil.cpu_percent(interval=None)
                 mem = psutil.virtual_memory().percent
             except Exception:
                 cpu, mem = 0, 0
 
-            # ---------- GPU（带保护）----------
+            # 连续满载计数
+            if cpu >= self._cpu_full_threshold:
+                self._cpu_full_count += 1
+            else:
+                self._cpu_full_count = 0
+
+            # ---------- GPU（原样保留）----------
             gpu_load = 0
             gpu_temp = 0
             now = time.time()
-
             if GPUtil and now >= self._gpu_skip_until:
                 try:
                     gpus = GPUtil.getGPUs()
@@ -74,30 +81,29 @@ class HardwareMonitor:
                     if self._gpu_fail_count >= 3:
                         self._gpu_skip_until = now + 60
 
-            self.status["cpu"] = cpu
-            self.status["mem"] = mem
-            self.status["gpu_load"] = gpu_load
-            self.status["gpu_temp"] = gpu_temp
+            self.status.update(cpu=cpu, mem=mem,
+                               gpu_load=gpu_load, gpu_temp=gpu_temp)
 
             # ---------- 报警判断 ----------
             alerts = []
-            if cpu >= 75:
-                alerts.append(f"CPU 占用 {cpu:.0f}% 啦！")
+            if self._cpu_full_count >= self._cpu_full_need:
+                alerts.append(f"CPU 连续 {self._cpu_full_count} 次满载 {cpu:.0f}% 啦！")
             if mem >= 95:
                 alerts.append("内存满了！！！")
-            if gpu_temp > 60:
+            if gpu_temp > 65:
                 alerts.append(f"热...热死啦！GPU {gpu_temp}°C")
-            if gpu_load > 80:
+            if gpu_load > 95:
                 alerts.append("...好累")
 
             if alerts and now - self.alert_time >= self.alert_cooldown:
                 self.alert_message = random.choice(alerts)
                 self.alert_time = now
+                self._cpu_full_count = 0
             else:
                 self.alert_message = None
 
             self._stop_event.wait(timeout=self.poll_interval)
-
+            
     def take_alert_message(self):
         msg = self.alert_message
         self.alert_message = None

@@ -8,7 +8,11 @@ class ChatViewModel:
     def __init__(self, pet_instance, wake_up_func=None):
         self.pet = pet_instance
         self.messages = []
-        self.msg_processor = MessageProcessor(pet_instance)
+        self.msg_processor = getattr(pet_instance, "message_processor", None)
+        if self.msg_processor is None:
+            self.msg_processor = MessageProcessor(pet_instance)
+        self.msg_processor.uploader = (getattr(pet_instance, "docs_uploader", None)
+                                       or self.msg_processor.uploader)        
         self.msg_processor.uploader = getattr(pet_instance, "docs_uploader", None)
         self.update_queue = queue.Queue()
         self.wake_up_func = wake_up_func
@@ -61,20 +65,13 @@ class ChatViewModel:
         return False
 
     def _finish_turn(self):
-        # 1. UI 暂存区清理
+        # UI 暂存区清理
         uploader = getattr(self.pet, "docs_uploader", None)
         if uploader:
             try:
                 uploader.on_turn_finished()
             except Exception as e:
                 print(f"[ChatVM] 文件暂存区清理失败: {e}")
-        # 2. 缓存池 TTL 递减
-        processor = getattr(self, "msg_processor", None)
-        if processor and hasattr(processor, 'cache_pool'):
-            try:
-                processor.cache_pool.tick()
-            except Exception as e:
-                print(f"[ChatVM] 缓存池 TTL 更新失败: {e}")
 
     def send_message_async(self, user_msg: str, file_nos=None):
         my_gen_id = self.pet.next_generation()
@@ -126,5 +123,12 @@ class ChatViewModel:
             self.update_queue.put((thinking_idx, final_reply))
             if self.wake_up_func:
                 self.wake_up_func()
-
+            try:
+                import os
+                if os.environ.get("XLLAMA_COMPACT_MODE", "post").strip().lower() == "post":
+                    if self.pet.is_generation_current(my_gen_id):
+                        self.msg_processor.compact_history_if_needed(generation_id=my_gen_id)
+            except Exception as e:
+                print(f"[Compact] post 压缩异常: {e}")
+            
         threading.Thread(target=fetch_reply, daemon=True).start()

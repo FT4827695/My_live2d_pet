@@ -31,10 +31,11 @@ TEMPERATURE_OPTIONS = [
     1.0,
 ]
 VRAM_EXTRA_OPTIONS = [
+    -512,
+    -256,
     0,
     256,
     512,
-    768,
 ]
 MTP_OPTIONS = [0, 1, 2]
 MTP_OPTIONS_FULL = list(range(9))
@@ -336,6 +337,8 @@ class MenuManager:
             v = 0
         if v > 0:
             return f"+{v} MB"
+        elif v < 0:
+            return f"{v} MB"
         return f"{v} MB"
 
     @staticmethod
@@ -448,7 +451,7 @@ class MenuManager:
                     {"id": "param_ctx", "text": indent + f"CTX: {ctx_value}", "enabled": can_change_params},
                     {"id": "param_kv", "text": indent + f"KV Cache: {kv_value}", "enabled": can_change_params},
                     {"id": "param_temp", "text": indent + f"温度: {self._format_temperature(temp_value)}", "enabled": can_change_params},
-                    {"id": "param_vram", "text": indent + f"显存调整: {self._format_vram_extra(vram_value)}", "enabled": can_change_params},
+                    {"id": "param_vram", "text": indent + f"显存微调: {self._format_vram_extra(vram_value)}", "enabled": can_change_params},
                     {"id": "param_think", "text": indent + f"思考: {self._format_enable_thinking(thinking_value)}", "enabled": can_change_params},
                     {"id": "param_mtp", "text": indent + f"MTP: {self._format_mtp(mtp_value)}", "enabled": can_change_params},
                     {"id": "advanced_params", "text": indent + "高级设置…", "enabled": can_change_params},
@@ -689,7 +692,7 @@ class MenuManager:
         self._cycle_int_option(
             key="vram_extra_mb",
             options=VRAM_EXTRA_OPTIONS,
-            label="显存调整",
+            label="显存微调",
             fallback=0,
             formatter=self._format_vram_extra,
         )

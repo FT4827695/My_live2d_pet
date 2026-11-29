@@ -3,9 +3,13 @@
 import json
 import os
 import time
-
+import re
+import image_ops
+import math
 from services import CodeExecutor
+from protocol_guard import PROTOCOL_LEAK_RE as _PROTOCOL_LEAK_RE
 
+import tempfile
 
 # ==================== 1. 工具 Schema 定义 ====================
 
@@ -136,32 +140,28 @@ def get_export_result_tool_schema():
             "name": "export_result",
             "strict": True,
             "description": (
-                "将分析或计算得到的结果保存为本地文件（保存到桌面）。"
-                "当用户明确要求保存、导出、存成文件时才调用此工具。"
-                "必须通过调用此工具来完成用户的保存请求，没有工具调用文件就没有保存。"
-                "工具会返回导出内容概览（行列数/列名）与存储层校验结果，"
-                "请据此确认导出的是否为目标结果；若不是，带 result_id 重新调用。"
+                "将分析/计算/图片编辑得到的结果保存为本地文件（保存到桌面）。"
+                "仅当用户明确要求保存、导出时调用，未明确指定文件格式时，传 format='auto' 或不传 format。"
+                "默认导出本轮最新结果；跨轮保存历史结果必须显式传 result_id。"
+                "相同内容自动去重，同一轮重复调用不会重复落盘，保存成功后无需再次调用。"
+                "工具返回导出内容概览与存储层校验结果。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "format": {
-                        "type": "string",
-                        "enum": ["auto", "txt", "csv", "json", "excel"],
-                        "description": "保存格式。auto 表示根据结果类型自动选择。"
-                    },
-                    "result_id": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "可选。指定要导出的结果编号，编号见导出工具返回的可导出清单。"
-                    }
+                    "format": {"type": "string",
+                               "enum": ["auto", "txt", "csv", "json", "excel"],
+                               "description": "保存格式。auto 表示根据结果类型自动选择。"},
+                    "result_id": {"type": "integer", "minimum": 1,
+                                  "description": "可选。指定要导出的结果编号；跨轮保存历史结果时必传。"},
+                    "force_new": {"type": "boolean",
+                                  "description": "可选。仅当用户明确要求『再存一份/重新生成新文件』时传 true；默认 false。"},
                 },
                 "required": [],
                 "additionalProperties": False
             }
         }
     }
-
 
 def get_web_search_tool_schema(source_names: str):
     return {
@@ -228,8 +228,72 @@ def get_read_web_article_tool_schema():
         }
     }
 
-# ==================== 2. Tool Loop 驱动器 ====================
+def get_image_operate_tool_schema():
+    return {
+        "type": "function",
+        "function": {
+            "name": "image_operate",
+            "strict": True,
+            "description": (
+                "对已经通过 view_cached_image 查看的图片执行编辑，系统在主进程受信执行器中处理，禁止手写 PIL 代码。\n"
+                "坐标协议：box/xy 一律使用 0-1000 归一化刻度（语义等同 bbox_2d），"
+                "左上原点，x 向右 y 向下，相对当前画布。"
+                "禁止输出像素坐标，禁止输出 coord_space 字段。"
+                "视觉判断的精确值无需取整到 10 或 100 的倍数，禁止为保险取 0 或 1000。\n"
+                "ops 按顺序执行；每次调用都从原图重新开始（修正=调整坐标重新调用，不是在上一结果上叠加）。\n"
+                "rotate: {op:'rotate',angle:数字(正数=顺时针),expand:bool(默认true,扩展画布防裁切)}\n"
+                "crop: {op:'crop',box:[x1,y1,x2,y2]} 裁剪后后续坐标相对新画布\n"
+                "draw_rect: {op:'draw_rect',box:[x1,y1,x2,y2],outline:'red',width:3}\n"
+                "draw_text: {op:'draw_text',xy:[x,y],text:'文字',fill:'red',size:24,"
+                "anchor:'tl/tm/tr/ml/mm/mr/bl/bm/br'(默认tl)} 系统自动测量文本、溢出自动缩字号并保证可见。\n"
+                "返回结果编号与新旧画布尺寸；结果图注入下一轮供自检，确认后 export_result(result_id=编号) 保存。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_no": {"type": "integer", "minimum": 1,
+                                "description": "要处理的缓存图片编号。必须先调用 view_cached_image 查看。"},
+                    "ops": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "图片操作序列，按顺序执行。所有 box/xy 均为 0-1000 刻度。",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": {"type": "string",
+                                       "enum": ["rotate", "crop", "draw_rect", "draw_text"]},
+                                "box": {"type": "array",
+                                        "items": {"type": "number"},
+                                        "minItems": 4, "maxItems": 4,
+                                        "description": "crop/draw_rect 必填，[x1,y1,x2,y2]"},
+                                "xy": {"type": "array",
+                                       "items": {"type": "number"},
+                                       "minItems": 2, "maxItems": 2,
+                                       "description": "draw_text 必填，[x,y]"},
+                                "angle": {"type": "number",
+                                          "description": "rotate 必填，正数=顺时针"},
+                                "expand": {"type": "boolean"},
+                                "outline": {"type": "string"},
+                                "width": {"type": "integer", "minimum": 1},
+                                "text": {"type": "string"},
+                                "fill": {"type": "string"},
+                                "size": {"type": "integer", "minimum": 8},
+                                "anchor": {"type": "string",
+                                           "enum": ["tl", "tm", "tr", "ml", "mm",
+                                                    "mr", "bl", "bm", "br"]},
+                            },
+                            "required": ["op"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["file_no", "ops"],
+                "additionalProperties": False
+            }
+        }
+    }
 
+# ==================== 2. Tool Loop 驱动器 ====================
 class ToolLoopDriver:
 
     MAX_ACTIVE_IMAGES = 10
@@ -314,6 +378,47 @@ class ToolLoopDriver:
         if page < 1:
             return None, f"参数 'page' 必须大于等于 1，当前值为 {page}。"
         return page, None
+
+    _IMG_OPS = ("rotate", "crop", "draw_rect", "draw_text")
+    _IMG_ANCHORS = ("tl", "tm", "tr", "ml", "mm", "mr", "bl", "bm", "br")
+
+    @staticmethod
+    def _img_nums(value, n):
+        if not isinstance(value, (list, tuple)) or len(value) != n:
+            return None, f"必须是 {n} 元数组"
+        out = []
+        for v in value:
+            if isinstance(v, bool):
+                return None, "元素必须是数字，不能是布尔值"
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                return None, f"元素必须是数字，当前 {v!r}"
+            if not math.isfinite(f):
+                return None, "元素必须是有限数字"
+            out.append(f)
+        return out, None
+
+    @staticmethod
+    def _img_norm_range(nums, op, field):
+        if max(nums) > 1020 or min(nums) < -20:
+            return (f"{op} 的 {field} 超出 0-1000 归一化范围: {nums}；"
+                    f"必须相对当前画布使用 0-1000 刻度，禁止填像素值")
+        return None
+
+    @staticmethod
+    def _img_opt_int(item, key, op, minimum):
+        if key not in item or item[key] is None:
+            return None
+        v = item[key]
+        if isinstance(v, bool):
+            return f"{op} 的 {key} 必须是整数"
+        try:
+            iv = int(float(v))
+        except (TypeError, ValueError):
+            return f"{op} 的 {key} 必须是整数，当前 {v!r}"
+        item[key] = max(minimum, iv)
+        return None
     
     def _validate_tool_args(self, func_name, args_str):
         try:
@@ -388,8 +493,14 @@ class ToolLoopDriver:
                 if isinstance(rid, bool) or not isinstance(rid, int) or rid < 1:
                     return None, "参数 'result_id' 必须是正整数。"
                 out["result_id"] = rid
+
+            fn = args.get("force_new")
+            if fn is not None:
+                if not isinstance(fn, bool):
+                    return None, "参数 'force_new' 必须是布尔值。"
+                out["force_new"] = fn
             return out, None
-        
+
         elif func_name == "web_search":
             query = args.get("query")
             if not isinstance(query, str) or not query.strip():
@@ -414,7 +525,85 @@ class ToolLoopDriver:
             if not isinstance(identifier, str) or not identifier.strip():
                 return None, "缺少必填参数 'identifier'，或 'identifier' 为空。"
             return {"identifier": identifier.strip()}, None
-        
+
+        elif func_name == "image_operate":
+            file_no = args.get("file_no")
+            ops = args.get("ops")
+            if file_no is None:
+                return None, "缺少必填参数 file_no"
+            file_no, err = ToolLoopDriver._normalize_file_no(file_no)
+            if err:
+                return None, err
+            if not isinstance(ops, list):
+                return None, "参数 ops 必须是操作对象数组"
+            if not ops or not all(isinstance(x, dict) for x in ops):
+                return None, "ops 必须是非空操作对象数组"
+
+            args.pop("coord_space", None)
+            dropped = []
+            clean_ops = []
+            for x in ops:
+                op = x.get("op")
+                if op not in ToolLoopDriver._IMG_OPS:
+                    return None, (f"不支持的 op: {op!r}，"
+                                  f"只允许 rotate/crop/draw_rect/draw_text")
+                if "coord_space" in x:
+                    dropped.append(x.get("coord_space"))
+                item = {k: v for k, v in x.items() if k != "coord_space"}
+
+                if op == "rotate":
+                    ang = item.get("angle")
+                    if ang is None:
+                        return None, "rotate 缺少 angle（正数=顺时针）"
+                    if isinstance(ang, bool):
+                        return None, "rotate 的 angle 必须是数字，不能是布尔值"
+                    try:
+                        item["angle"] = float(ang)
+                    except (TypeError, ValueError):
+                        return None, f"rotate 的 angle 必须是数字，当前 {ang!r}"
+                    if "expand" in item and not isinstance(item["expand"], bool):
+                        return None, "rotate 的 expand 必须是布尔值"
+
+                elif op in ("crop", "draw_rect"):
+                    nums, e = ToolLoopDriver._img_nums(item.get("box"), 4)
+                    if e:
+                        return None, (f"{op} 的 box {e}；"
+                                      f"格式 box=[x1,y1,x2,y2]，0-1000 刻度")
+                    rng = ToolLoopDriver._img_norm_range(nums, op, "box")
+                    if rng:
+                        return None, rng
+                    item["box"] = nums
+                    if op == "draw_rect":
+                        e = ToolLoopDriver._img_opt_int(item, "width", op, 1)
+                        if e:
+                            return None, e
+
+                elif op == "draw_text":
+                    nums, e = ToolLoopDriver._img_nums(item.get("xy"), 2)
+                    if e:
+                        return None, f"draw_text 的 xy {e}；格式 xy=[x,y]，0-1000 刻度"
+                    rng = ToolLoopDriver._img_norm_range(nums, "draw_text", "xy")
+                    if rng:
+                        return None, rng
+                    item["xy"] = nums
+                    if not str(item.get("text") or "").strip():
+                        return None, "draw_text 的 text 不能为空"
+                    anchor = item.get("anchor")
+                    if anchor is not None:
+                        a = str(anchor).strip().lower()
+                        if a not in ToolLoopDriver._IMG_ANCHORS:
+                            return None, ("draw_text 的 anchor 只支持 "
+                                          + "/".join(ToolLoopDriver._IMG_ANCHORS))
+                        item["anchor"] = a
+                    e = ToolLoopDriver._img_opt_int(item, "size", op, 8)
+                    if e:
+                        return None, e
+
+                clean_ops.append(item)
+
+            if dropped:
+                print(f"[image_operate] 忽略模型自述 coord_space={dropped}，统一按 norm1000")
+            return {"file_no": file_no, "ops": clean_ops}, None
         else:
             return None, f"未知工具: {func_name}"
 
@@ -440,16 +629,115 @@ class ToolLoopDriver:
             f"下一步建议: {next_action}"
         )
 
+    @staticmethod
+    def _trim_tool_history(messages):
+        try:
+            from response_stats import (
+                estimate_messages_tokens, get_n_ctx, get_max_prompt_tokens,
+            )
+            budget = get_max_prompt_tokens(get_n_ctx())
+            ratio = float(os.environ.get("XLLAMA_LOOP_TRIM_RATIO", "0.8"))
+            limit = int(budget * min(0.95, max(0.3, ratio)))
+            if estimate_messages_tokens(messages) <= limit:
+                return
+            keep = max(64, int(os.environ.get("XLLAMA_LOOP_TRIM_KEEP", "200")))
+            for m in messages:
+                if m.get("role") != "tool":
+                    continue
+                c = m.get("content")
+                if not isinstance(c, str) or len(c) <= keep + 60:
+                    continue
+                m["content"] = (
+                    c[:keep] +
+                    "\n[系统] 该工具结果较早，正文已省略以节省上下文；"
+                    "如仍需完整内容，请重新调用对应工具。"
+                )
+                if estimate_messages_tokens(messages) <= limit:
+                    return
+        except Exception:
+            pass
+
+    def _run_image_operate(self, args, message_processor):
+        file_no = args["file_no"]
+        ops = args["ops"]
+        if message_processor is None:
+            return {"ok": False, "error_type": "env_error", "error": "message_processor不可用"}
+        entry = message_processor.cache_pool.get(str(file_no)) \
+            if hasattr(message_processor, "cache_pool") else None
+        img_path = entry.get("data") if entry else None
+        if not img_path or img_path not in message_processor.active_image_paths:
+            return {"ok": False, "error_type": "image_not_viewed",
+                    "error": f"图片 {file_no} 尚未注入视觉上下文，禁止盲操作。",
+                    "next_action": f"先调用 view_cached_image(file_no={file_no})，下一轮看到图片后再调用 image_operate。"}
+        ok, meta, log = message_processor._run_image_ops(file_no=file_no, ops=ops)
+        if not ok:
+            return {"ok": False, "error_type": "operate_failed", "error": log}
+        result_path = meta["result_path"]
+        paths = message_processor.active_image_paths
+        for p in [p for p in paths
+                  if os.path.dirname(os.path.abspath(p)) == os.path.abspath(image_ops.WORK_DIR)
+                  and os.path.basename(p).startswith("edit_")]:
+            paths.remove(p)
+        if result_path not in paths:
+            paths.append(result_path)
+            while len(paths) > self.MAX_ACTIVE_IMAGES:
+                paths.pop(0)
+        message_processor._turns_since_image_access = 0
+        message_processor._prune_image_workspace()
+        note = (f"\n[自检] 编辑结果图（画布 {meta['width']}x{meta['height']}）已注入下一轮视觉输入。"
+                f"下一轮对照原图核对，用户的编辑指令是否精准达成。"
+                f"若有偏差，修正坐标后重新调用 image_operate；确认无误后调用 "
+                f"export_result(result_id={meta['candidate_id']}) 保存。")
+        return {"ok": True,
+                "data": f"图片 {file_no} 处理完成，结果编号 #{meta['candidate_id']}。\n执行日志：{log}{note}"}
+
+    @staticmethod
+    def _dump_trace(tool_trace):
+        if os.environ.get("XLLAMA_TOOL_TRACE_PRINT", "0").strip().lower() not in ("1", "true", "on"):
+            return
+        try:
+            seq = " → ".join(
+                f"{t.get('name')}({'ok' if t.get('ok') else 'fail'})" for t in tool_trace)
+            print(f"[ToolLoop] trace({len(tool_trace)}): {seq or '（无工具调用）'}")
+            for t in tool_trace:
+                if t.get("name") in ("image_operate", "export_result"):
+                    print(f"    {t.get('name')} args="
+                          f"{json.dumps(t.get('args'), ensure_ascii=False)[:300]}")
+        except Exception:
+            pass
+
     def run(self, messages, tools, df=None, dfs=None, cache_pool=None,
             max_loops=5, generation_id=None, message_processor=None,
-            stats=None, image_paths=None):
+            stats=None, image_paths=None, image_anchor_index=None,
+            save_requested=False):
+        _trace = []
+        try:
+            return self._run_loop(
+                messages, tools,
+                df=df, dfs=dfs, cache_pool=cache_pool,
+                max_loops=max_loops, generation_id=generation_id,
+                message_processor=message_processor, stats=stats,
+                image_paths=image_paths, image_anchor_index=image_anchor_index,
+                save_requested=save_requested, _trace=_trace,
+            )
+        finally:
+            self._dump_trace(_trace)
+            
+    def _run_loop(self, messages, tools, df=None, dfs=None, cache_pool=None,
+                  max_loops=5, generation_id=None, message_processor=None,
+                  stats=None, image_paths=None, image_anchor_index=None,
+                  save_requested=False, _trace=None):
         engine = self.pet.llm_engine
         current_messages = list(messages)
+        if image_anchor_index is None:
+            image_anchor_index = len(current_messages) - 1
+            
         used_fc = False
-        tool_trace = [] 
-
+        tool_trace = _trace if _trace is not None else []
+        image_pending_export = False
+        self._export_gate_fired = False
         searched_queries = set()
-
+        
         if message_processor is not None and hasattr(message_processor, "active_image_paths"):
             active_image_paths = message_processor.active_image_paths
         else:
@@ -502,13 +790,33 @@ class ToolLoopDriver:
                         "如果信息不足，说明已完成到哪一步、还缺什么，并询问用户是否继续。"
                     ),
                 })
+
+            if image_pending_export and loop_idx == max_loops - 3:
+                current_messages.append({
+                    "role": "user",
+                    "content": (
+                        "[系统提示] 编辑图尚未导出，本轮起只剩 3 次工具预算。"
+                        "请在接下来 2 轮内完成 export_result；自检修正最多一次且修正后立刻导出。"
+                    ),
+                })
+            if image_pending_export and loop_idx == max_loops - 2:
+                current_messages.append({
+                    "role": "user",
+                    "content": (
+                        "[系统提示] 编辑图尚未导出且只剩本轮一次工具预算。"
+                        "本轮须调用 export_result 落盘；优先保证正确；如仍有明显偏差可修正一次，修正后立即导出。"
+                    ),
+                })
+            
+            self._trim_tool_history(current_messages)                
             _t_model = time.perf_counter()
             resp = engine.generate(
                 current_messages,
                 image_paths=active_image_paths,
                 tools=None if is_last_loop else tools,
-                return_raw_dict=True
-            )
+                return_raw_dict=True,
+                image_anchor_index=image_anchor_index,
+            )            
             if stats is not None:
                 try:
                     stats.add_model_time(time.perf_counter() - _t_model)
@@ -550,12 +858,47 @@ class ToolLoopDriver:
                     "result_head": "arguments JSON 非法（生成被截断）",
                 })
 
-                continue 
+                continue
 
+            try:
+                _usage = resp.get("usage") or {}
+                _pt = int(_usage.get("prompt_tokens") or 0)
+                if _pt > 0:
+                    from response_stats import note_prompt_overhead
+                    _has_images = bool(active_image_paths) and bool(
+                        getattr(engine, "mmproj_path", None)
+                    )
+                    note_prompt_overhead(
+                        current_messages, _pt,
+                        has_tools=bool(tools) and not is_last_loop,
+                        has_images=_has_images,
+                    )
+            except Exception:
+                pass
+            
             content = resp.get("content", "")
-            tool_calls = resp.get("tool_calls")
+            tool_calls = resp.get("tool_calls")            
             reasoning = resp.get("reasoning_content", "")
 
+            if (not tool_calls and content and not is_last_loop
+                    and _PROTOCOL_LEAK_RE.search(content)):
+                current_messages.append({"role": "assistant", "content": content})
+                current_messages.append({
+                    "role": "user",
+                    "content": (
+                        "[系统提示] 你在正文中模拟了工具返回（image_tool_result / tool_result_id / "
+                        "source_type / note 等 XML，或 toolu_ 开头的 ID）。"
+                        "工具返回只能由系统以 tool 消息注入，禁止伪造，也禁止抢先声称“已保存/已完成”。\n"
+                        "若任务未完成，请继续以 function calling 规范调用工具；"
+                        "若已完成，用自然语言直接回复用户。"
+                    ),
+                })
+                tool_trace.append({
+                    "name": "_protocol_violation", "args": {}, "ok": False,
+                    "result_head": "正文模拟工具返回，已注入纠正提示",
+                })
+                continue
+        
             if tool_calls:
                 used_fc = True
 
@@ -613,8 +956,9 @@ class ToolLoopDriver:
 
                                 if output:
                                     last_output = output
-
-                                _record(raw_result, output)
+                                    
+                                if raw_result is not None:
+                                    _record(raw_result, output)
 
                             else:
                                 structured_result["error_type"] = "code_execution_error"
@@ -674,11 +1018,23 @@ class ToolLoopDriver:
                         elif func_name == "export_result":
                             exp_res = self._run_export(args, message_processor)
                             structured_result.update(exp_res)
-
+                            if structured_result.get("ok"):
+                                image_pending_export = False
                             if not structured_result.get("ok"):
                                 structured_result.setdefault(
                                     "next_action",
                                     "请确认是否有可导出的结果（需先进行计算或分析），或检查 format 参数是否合法。"
+                                )
+
+                        elif func_name == "image_operate":
+                            io_res = self._run_image_operate(args, message_processor)
+                            structured_result.update(io_res)
+                            if structured_result.get("ok"):
+                                image_pending_export = True                            
+                            if not structured_result.get("ok"):
+                                structured_result.setdefault(
+                                    "next_action",
+                                    "检查file_no是否正确、ops操作格式是否符合要求。"
                                 )
 
                         elif func_name == "web_search":
@@ -745,10 +1101,27 @@ class ToolLoopDriver:
                     except Exception:
                         pass
                     
-                continue
+                    continue
 
+                if not is_last_loop and not self._export_gate_fired:
+                    exported_ok = any(t.get("name") == "export_result" and t.get("ok")
+                                      for t in tool_trace)
+                    fake_file = bool(re.search(
+                        r"[\w\u4e00-\u9fff]+_\d{8}_\d{6}\.(?:png|xlsx|csv|txt|json)",
+                        content or ""))
+                    if (save_requested or fake_file) and not exported_ok:
+                        self._export_gate_fired = True
+                        current_messages.append({"role": "assistant", "content": content or ""})
+                        current_messages.append({"role": "user", "content": (
+                            "[系统校验] 本轮没有成功的 export_result 调用，文件并未保存。"
+                            "禁止声称已保存，禁止在正文里复述工具调用格式。\n"
+                            "现在必须调用 export_result 完成落盘；若图片还没编辑，先调用 image_operate。"
+                        )})
+                        tool_trace.append({"name": "_export_gate", "args": {}, "ok": False,
+                                           "result_head": "声称完成但无成功导出，已注入纠正"})
+                        continue
             return content, last_raw_result, last_output, used_fc, tool_trace
-
+            
         print(f"[ToolLoop] 轮数耗尽仍未产出最终回复（max_loops={max_loops}）")
         return "（处理轮数达到上限）", last_raw_result, last_output, used_fc, tool_trace
     
@@ -801,29 +1174,44 @@ class ToolLoopDriver:
                 "error": "当前模型没有加载视觉模块，无法查看图片。"
             }
 
+        size_note = self._image_size_note(img_path)
+
         if img_path in active_image_paths:
             return {
                 "ok": True,
                 "data": (
-                    f"图片{file_no}已在当前视觉上下文中。"
+                    f"图片{file_no}已在当前视觉上下文中。{size_note}"
+                    f"编辑立即调用 image_operate，保存调用 export_result。"
                     f"请直接基于图片内容回答，不要重复调用 view_cached_image。"
                 )
             }
-
-        if len(active_image_paths) >= self.MAX_ACTIVE_IMAGES:
+        
+        effective_cap = self.MAX_ACTIVE_IMAGES
+        try:
+            from response_stats import (
+                get_n_ctx, get_max_prompt_tokens, get_image_token_cost,
+            )
+            prompt_budget = get_max_prompt_tokens(get_n_ctx())
+            img_cost = get_image_token_cost()
+            frac = float(os.environ.get("XLLAMA_IMAGE_BUDGET_FRAC", "0.5"))
+            frac = min(0.9, max(0.1, frac))
+            max_by_tokens = int((prompt_budget * frac) // img_cost)
+            effective_cap = max(1, min(self.MAX_ACTIVE_IMAGES, max_by_tokens))
+        except Exception:
+            pass
+        if len(active_image_paths) >= effective_cap:
             return {
                 "ok": False,
                 "error_type": "too_many_images",
                 "error": (
-                    f"当前同时查看的图片数量已达上限（{self.MAX_ACTIVE_IMAGES}张）。"
+                    f"当前同时查看的图片数量已达上限（{effective_cap}张）。"
                 ),
                 "next_action": (
                     "请先基于已查看的图片回答，或减少同时查看的图片数量。"
                 )
             }
-
+        
         active_image_paths.append(img_path)
-
         try:
             cache_pool.mark_as_read(str(file_no))
         except Exception:
@@ -832,78 +1220,80 @@ class ToolLoopDriver:
         return {
             "ok": True,
             "data": (
-                f"图片{file_no}已加入下一轮视觉输入。"
-                f"当前轮禁止声称已经看到图片；下一轮请直接基于图片内容回答。"
+                f"图片{file_no}已加入视觉输入。{size_note}"
+                f"若用户要求编辑或保存，请立即继续调用 image_operate / export_result 完成任务。"
             )
         }
-
+    
+    @staticmethod
+    def _image_size_note(img_path):
+        try:
+            from PIL import Image
+            with Image.open(img_path) as im:
+                return f"画布尺寸: {im.size[0]}x{im.size[1]} 像素（坐标原点为左上角）。"
+        except Exception:
+            return ""
+    
     def _run_export(self, args, message_processor):
         try:
             import file_exporter
         except Exception as e:
             return {"ok": False, "error_type": "module_error", "error": f"导出模块不可用：{e}"}
-
         fmt = str(args.get("format") or "auto").strip().lower()
         requested = None if fmt in ("", "auto") else fmt
         need_table = fmt in ("excel", "csv")
-
-        candidates = getattr(message_processor, "_export_candidates", None) or []
+        force_new = bool(args.get("force_new", False))
+        candidates = [c for c in (getattr(message_processor, "_export_candidates", None) or [])
+                      if isinstance(c, dict)]
         rid = args.get("result_id")
+        cur_turn = getattr(message_processor, "_turn_index", None)
 
         def _listing():
             if not candidates:
                 return "（空）"
-            return "；".join(
-                f"#{c['id']} [{c.get('kind')}] {c.get('summary', '')}"
-                for c in candidates
-            )
+            return "；".join(f"#{c['id']} [{c.get('kind')}] {c.get('summary', '')}" for c in candidates)
+
+        def _compatible(c):
+            return bool(c.get("is_table")) if need_table else True
 
         if rid is not None:
             payload = next((c for c in candidates if c.get("id") == rid), None)
             if payload is None:
-                return {
-                    "ok": False, "error_type": "unknown_result_id",
-                    "error": f"找不到编号 {rid} 的结果。当前可导出：{_listing()}",
-                    "next_action": "改用正确的 result_id，或省略该参数导出默认结果。",
-                }
+                return {"ok": False, "error_type": "unknown_result_id",
+                        "error": f"找不到编号 {rid} 的结果。当前可导出：{_listing()}",
+                        "next_action": "改用正确的 result_id。"}
             if need_table and not payload.get("is_table"):
-                return {
-                    "ok": False,
-                    "error_type": "not_table_payload",
-                    "error": (
-                        f"#{rid} 不是表格结果（kind={payload.get('kind')}），"
-                        f"无法以 {fmt} 导出。"
-                    ),
-                    "next_action": (
-                        "改用 format='txt'/'json' 导出文本；"
-                        "或先执行 execute_python_code 得到一个 DataFrame/Series 赋值给 result，"
-                        "再调用 export_result。"
-                    ),
-                }
+                return {"ok": False, "error_type": "not_table_payload",
+                        "error": f"#{rid} 不是表格结果（kind={payload.get('kind')}），无法以 {fmt} 导出。",
+                        "next_action": "改用 format='txt'/'json'，或先执行 execute_python_code 得到 DataFrame/Series 赋值给 result。"}
         else:
-            payload = next((c for c in reversed(candidates) if c.get("is_table")), None)
-            if payload is None and need_table:
-                return {
-                    "ok": False,
-                    "error_type": "no_table_payload",
-                    "error": (
-                        f"当前没有可导出的表格结果（请求格式 {fmt}）。"
-                        f"现有候选：{_listing()}"
-                    ),
-                    "next_action": (
-                        "请先执行 execute_python_code 并把目标数据赋值给 result "
-                        "（DataFrame 或 Series），再调用 export_result；"
-                        "或改用 format='txt'/'json' 导出文本。"
-                    ),
-                }
-            if payload is None:
-                payload = candidates[-1] if candidates else getattr(
-                    message_processor, "last_exportable", None)
+            compat = [c for c in candidates if _compatible(c)]
+            current = [c for c in compat if cur_turn is not None and c.get("turn") == cur_turn]
+            if current:
+                payload = current[-1]
+            elif len(compat) == 1:
+                payload = compat[0]
+            elif compat:
+                return {"ok": False, "error_type": "ambiguous_result",
+                        "error": f"本轮没有新的可导出结果，存在多个历史候选：{_listing()}",
+                        "next_action": "请根据用户意图选择正确的 result_id 重新调用 export_result，不要猜测。"}
+            elif need_table:
+                return {"ok": False, "error_type": "no_table_payload",
+                        "error": f"当前没有可导出的表格结果（请求格式 {fmt}）。现有候选：{_listing()}",
+                        "next_action": "先执行 execute_python_code 把目标数据赋值给 result（DataFrame/Series），再导出。"}
+            else:
+                return {"ok": False, "error_type": "no_payload",
+                        "error": "当前还没有可以保存的结果，请先进行分析或图片处理操作。"}
 
-        if not payload:
-            return {"ok": False, "error_type": "no_payload",
-                    "error": "当前还没有可以保存的结果，请先进行分析或计算。"}
-        
+        exported = getattr(self, "_exported_this_run", {})
+        pid = payload.get("id")
+        if not force_new and pid in exported:
+            return {"ok": True,
+                    "data": exported[pid] + "\n（本轮该结果已保存，未重复写入；无需再次调用 export_result）"}
+
+        payload = {**payload}
+        if force_new:
+            payload["force_new"] = True
         try:
             res = file_exporter.save_exportable(payload, requested)
         except Exception as e:
@@ -917,40 +1307,26 @@ class ToolLoopDriver:
             except Exception:
                 pass
             lines = [f"已成功保存到桌面：{os.path.basename(res.get('path', ''))}"]
+            if res.get("deduped"):
+                lines.append("（该文件此前已生成，本次未重复写入）")
             lines.append(f"导出内容：#{payload.get('id', '?')} {payload.get('summary', '')}")
-            cur = getattr(message_processor, "_turn_index", None)
             pt = payload.get("turn")
-            if cur is not None and pt is not None and pt < cur:
-                lines.append(f"注意：该结果产生于第 {pt} 轮，不是本轮的新结果。")
-            if len(candidates) > 1:
-                lines.append("可导出结果：" + "；".join(
-                    f"#{c['id']}{'(本次)' if c is payload else ''} {c.get('summary', '')}"
-                    for c in candidates))
-                lines.append("若导出的不是目标结果，请带 result_id 重新调用。")
+            if cur_turn is not None and pt is not None and pt < cur_turn:
+                lines.append(f"注意：该结果产生于第 {pt} 轮（历史结果），请向用户说明。")
             if res.get("note"):
                 lines.append(f"说明：{res['note']}")
-            return {"ok": True, "data": "\n".join(lines)}
+            lines.append("本轮保存已完成，无需重复调用 export_result。")
+            data = "\n".join(lines)
+            if pid is not None:
+                exported[pid] = data
+                self._exported_this_run = exported
+            return {"ok": True, "data": data}
 
         err = res.get("error_code", "unknown")
         if err == "desktop_unavailable":
             return {"ok": False, "error_type": "path_error", "error": "找不到桌面路径。"}
-        if err == "not_tabular":
-            saved = res.get("path")
-            saved_name = os.path.basename(saved) if saved else "(未知)"
-            return {
-                "ok": False,
-                "error_type": "not_tabular",
-                "error": (
-                    f"结果无法解析为表格，已按文本保存为 {saved_name}，"
-                    f"格式不是请求的 {fmt}。"
-                ),
-                "next_action": (
-                    "如果确实需要 excel/csv，请先得到 DataFrame/Series 再导出；"
-                    "若文本格式可接受，请改用 format='txt'。"
-                ),
-            }
         return {"ok": False, "error_type": "save_failed", "error": f"保存失败（{err}）。"}
-    
+
     def _run_web_search(self, args, aborted):
         try:
             from internet_settings import InternetSettings

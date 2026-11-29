@@ -9,12 +9,21 @@ if __name__ == "__main__":
 # ============================================================================
 # 路径设置
 # ============================================================================
-base_dir = os.path.dirname(os.path.abspath(__file__))
-plugin_dir = os.path.join(base_dir, "Lib")
-sys.path.insert(0, plugin_dir)
+def get_base_dir():
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(sys.executable)
+        os.chdir(exe_dir)
+        return exe_dir
+    else:
+        return os.path.dirname(os.path.abspath(__file__))
 
-if getattr(sys, 'frozen', False):
-    os.chdir(os.path.dirname(sys.executable))
+BASE_DIR = get_base_dir()
+
+lib_dir = os.path.join(BASE_DIR, "Lib")
+llm_module_dir = os.path.join(BASE_DIR, "llm_files")
+for p in [lib_dir, llm_module_dir]:
+    if p not in sys.path:
+        sys.path.insert(0, p)
 
 import time
 import random
@@ -38,7 +47,7 @@ from sketch_transition import (
     SketchTransition,
     OUT_DRAIN, OUT_ERASE,
     IN_LINE, IN_FILL_DELAY, IN_FILL, IN_TOTAL,
-    LINE_FADE_T0, LINE_FADE_T1,IN_SCALE_START, ease_out_back, 
+    LINE_FADE_T0, LINE_FADE_T1,IN_SCALE_START, ease_out_back,
 )
 
 from dataclasses import dataclass
@@ -65,15 +74,6 @@ from llm_manager import LlmManager
 from conversation_store import ConversationStore
 from agent_service import AgentService
 import setting_button
-
-def get_base_dir():
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(sys.executable)
-    else:
-        return os.path.dirname(os.path.abspath(__file__))
-
-
-BASE_DIR = get_base_dir()
 
 @dataclass
 class PendingMotion:
@@ -696,9 +696,9 @@ class Live2DPet:
         except Exception as e:
             print(f"[退出] 清理 JSON 缓存失败: {e}")
         
-    def show_bubble(self, text, duration=None):
-        self.bubble_controller.show(text, duration=duration)
-
+    def show_bubble(self, text, duration=None, protect=False):
+        self.bubble_controller.show(text, duration=duration, protect=protect)
+        
     def queue_bubble(self, text):
         self.bubble_controller.queue(text)
         
@@ -1238,8 +1238,8 @@ class Live2DPet:
                 # 硬件报警气泡
                 alert_msg = self.hardware_monitor.take_alert_message()
                 if alert_msg:
-                    self.show_bubble(alert_msg, duration=4.0)
-            
+                    self.show_bubble(alert_msg, duration=4.0, protect=True)
+                
                 self.bubble_controller.process_pending()
 
                 if self.motion_lock and time.time() > self.lock_end_time:

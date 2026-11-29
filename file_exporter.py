@@ -9,7 +9,12 @@ import io
 import csv
 import json
 import datetime
+import hashlib
+import threading
 import traceback
+import shutil
+
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
@@ -22,6 +27,10 @@ try:
 except Exception:
     np = None
 
+try:
+    from PIL import Image
+except Exception:
+    Image = None
 
 EXPORT_TABLE_EXTENSIONS = {".xlsx", ".csv"}
 
@@ -33,6 +42,66 @@ _NULL_TOKENS = {"", "nan", "none", "null", "na", "n/a", "<na>", "nat", "-", "--"
 _STORAGE_CHECK_MAX_CELLS = 50000
 _NUM_TEXT_RE = re.compile(r"^[+-]?[\d,，]+(?:\.\d+)?$")
 
+_DEDUP_CACHE_MAX = 128
+_dedup_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+_export_lock = threading.RLock()
+
+def _content_fingerprint(data: Any, kind: str, ext: str) -> str:
+    h = hashlib.sha256()
+    h.update(str(kind).encode("utf-8")); h.update(b"\x00")
+    h.update(str(ext).encode("utf-8")); h.update(b"\x00")
+
+    if pd is not None and isinstance(data, pd.DataFrame):
+        h.update(data.to_csv(index=False).encode("utf-8"))
+    elif pd is not None and isinstance(data, pd.Series):
+        h.update(data.to_csv().encode("utf-8"))
+    elif (
+        isinstance(data, dict)
+        and pd is not None
+        and data
+        and all(isinstance(v, pd.DataFrame) for v in data.values())
+    ):
+        for k in sorted(data.keys(), key=str):
+            h.update(str(k).encode("utf-8")); h.update(b"\x00")
+            h.update(data[k].to_csv(index=False).encode("utf-8"))
+            h.update(b"\x01")
+    elif isinstance(data, str):
+        h.update(data.encode("utf-8"))
+    else:
+        try:
+            h.update(
+                json.dumps(data, ensure_ascii=False, sort_keys=True,
+                           default=_json_default).encode("utf-8")
+            )
+        except Exception:
+            h.update(repr(data).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _file_fingerprint(path: str, kind: str, ext: str) -> str:
+    h = hashlib.sha256()
+    h.update(str(kind).encode("utf-8")); h.update(b"\x00")
+    h.update(str(ext).encode("utf-8")); h.update(b"\x00")
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def _dedup_lookup(cache_key: str) -> Optional[Dict[str, Any]]:
+    entry = _dedup_cache.get(cache_key)
+    if entry is None:
+        return None
+    if not os.path.exists(entry.get("path") or ""):
+        _dedup_cache.pop(cache_key, None)
+        return None
+    _dedup_cache.move_to_end(cache_key)
+    return dict(entry)
+
+def _dedup_put(cache_key: str, entry: Dict[str, Any]) -> None:
+    _dedup_cache[cache_key] = dict(entry)
+    _dedup_cache.move_to_end(cache_key)
+    while len(_dedup_cache) > _DEDUP_CACHE_MAX:
+        _dedup_cache.popitem(last=False)
 
 def _verify_xlsx_storage(path: str, header_rows=None):
     try:
@@ -222,107 +291,156 @@ def _unique_columns(names) -> List[str]:
 
 
 # ===================== 主导出接口 =====================
-def save_exportable(
-    payload: Dict[str, Any],
-    requested_format: Optional[str] = None
-) -> Dict[str, Any]:
+def save_exportable(payload: Dict[str, Any], requested_format: Optional[str] = None) -> Dict[str, Any]:
     try:
         if not payload:
             return _fail("empty_payload")
-
         desktop = get_desktop_dir(True)
         if not desktop:
             return _fail("desktop_unavailable")
-
         data = payload.get("data")
         kind = payload.get("kind", "text")
-        filename_base = (
-            payload.get("filename_base")
-            or payload.get("source_label")
-            or "导出结果"
-        )
+        filename_base = payload.get("filename_base") or payload.get("source_label") or "导出结果"
+        force_new = bool(payload.get("force_new", False))
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        base_name = sanitize_filename(filename_base) or "导出结果"
+
+        # ---- 图片 ----
+        if kind == "image" and isinstance(data, str) and os.path.isfile(data):
+            ext = ".png"
+            cache_key = None
+            try:
+                cache_key = "c:" + _file_fingerprint(data, kind, ext)
+            except Exception as e:
+                print(f"[FileExporter] 图片指纹计算失败，跳过去重: {e}")
+            with _export_lock:
+                if not force_new and cache_key:
+                    hit = _dedup_lookup(cache_key)
+                    if hit is not None:
+                        return {**hit, "deduped": True}
+                path = _unique_path(desktop, f"{base_name}_{timestamp}{ext}")
+                try:
+                    shutil.copyfile(data, path)
+                except Exception as e:
+                    print(f"[FileExporter] 图片复制失败: {e}")
+                    return _fail("write_failed")
+                if not os.path.exists(path):
+                    return _fail("write_failed")
+                result = {"success": True, "path": path, "format": ext,
+                          "bubble_kind": "doc", "note": None, "storage_check": None}
+                if cache_key:
+                    _dedup_put(cache_key, result)
+                return result
+
+        # ---- PIL 图片 ----
+        if Image is not None and isinstance(data, Image.Image):
+            ext = ".png"
+            cache_key = None
+            try:
+                h = hashlib.sha256()
+                h.update(b"image\x00")
+                h.update(str(data.size).encode()); h.update(str(data.mode).encode())
+                h.update(data.tobytes())
+                cache_key = "c:" + h.hexdigest()
+            except Exception:
+                cache_key = None
+            with _export_lock:
+                if not force_new and cache_key:
+                    hit = _dedup_lookup(cache_key)
+                    if hit is not None:
+                        return {**hit, "deduped": True}
+                path = _unique_path(desktop, f"{base_name}_{timestamp}{ext}")
+                try:
+                    data.save(path)
+                except Exception as e:
+                    print(f"[FileExporter] 图片写入失败: {e}")
+                    return _fail("write_failed")
+                if not os.path.exists(path):
+                    return _fail("write_failed")
+                result = {"success": True, "path": path, "format": ext,
+                          "bubble_kind": "doc", "note": None, "storage_check": None}
+                if cache_key:
+                    _dedup_put(cache_key, result)
+                return result
 
         req = _normalize_format(requested_format)
         normalized_data, resolved_kind = _normalize_export_data(data, kind, req)
         ext = _resolve_extension(resolved_kind, req)
-
         note = None
         storage_check = None
-        if req == "csv" and ext == ".xlsx":
-            note = (
-                "结果包含多张表（如汇总+明细），CSV 只能存放单张表，"
-                "已改用 Excel 多工作表保存。"
-            )
 
-        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        base_name = sanitize_filename(filename_base) or "导出结果"
-        path = _unique_path(desktop, f"{base_name}_{timestamp}{ext}")
+        if req in ("excel", "csv") and _to_single_dataframe(normalized_data) is None:
+            ext = ".txt"
+            note = ("请求表格导出（excel/csv），但结果无法解析为表格结构"
+                    "（缺少表头或列数不一致），已按文本原样保存，未做猜测性拆列。"
+                    "如确需表格，请先得到 DataFrame/Series 结果。")
 
-        if ext == ".txt":
-            if isinstance(normalized_data, str):
-                normalized_data = _clean_export_text(normalized_data)
-            _write_text(path, normalized_data)
-        elif ext == ".json":
-            _write_json(path, normalized_data)
-        elif ext == ".csv":
-            _write_csv(path, normalized_data)
-        elif ext == ".xlsx":
-            try:
-                _write_xlsx(path, normalized_data)
-            except Exception as e:
-                print(f"[FileExporter] xlsx写入失败，尝试回退: {e}")
-                traceback.print_exc()
-                df = _to_single_dataframe(normalized_data)
-                if df is not None:
-                    path = _unique_path(desktop, f"{base_name}_{timestamp}.csv")
-                    _write_csv(path, df)
-                    ext = ".csv"
-                    extra = "Excel 写入失败（可能缺少 openpyxl），已回退为 CSV 单表保存。"
+        cache_key = None
+        try:
+            cache_key = "c:" + _content_fingerprint(normalized_data, resolved_kind, ext)
+        except Exception as e:
+            print(f"[FileExporter] 指纹计算失败，跳过去重: {e}")
+
+        with _export_lock:
+            if not force_new and cache_key:
+                hit = _dedup_lookup(cache_key)
+                if hit is not None:
+                    return {**hit, "deduped": True}
+            if req == "csv" and ext == ".xlsx":
+                note = "结果包含多张表，CSV 只能存放单张表，已改用 Excel 多工作表保存。"
+            path = _unique_path(desktop, f"{base_name}_{timestamp}{ext}")
+            if ext == ".txt":
+                _write_text(path, normalized_data)
+            elif ext == ".json":
+                _write_json(path, normalized_data)
+            elif ext == ".csv":
+                _write_csv(path, normalized_data)
+            elif ext == ".xlsx":
+                original_path = path
+                try:
+                    _write_xlsx(path, normalized_data)
+                except Exception as e:
+                    try:
+                        os.remove(original_path)
+                    except Exception:
+                        pass
+                    print(f"[FileExporter] xlsx写入失败，尝试回退: {e}")
+                    traceback.print_exc()
+                    df = _to_single_dataframe(normalized_data)
+                    if df is not None:
+                        path = _unique_path(desktop, f"{base_name}_{timestamp}.csv")
+                        _write_csv(path, df)
+                        ext = ".csv"
+                        extra = "Excel 写入失败（可能缺少 openpyxl），已回退为 CSV 单表保存。"
+                    else:
+                        path = _unique_path(desktop, f"{base_name}_{timestamp}.txt")
+                        _write_text(path, normalized_data)
+                        ext = ".txt"
+                        extra = "Excel 写入失败且无法表格化，已回退为文本保存。"
+                    note = f"{note} {extra}" if note else extra
                 else:
-                    path = _unique_path(desktop, f"{base_name}_{timestamp}.txt")
-                    _write_text(path, normalized_data)
-                    ext = ".txt"
-                    extra = "Excel 写入失败且无法表格化，已回退为文本保存。"
-                note = f"{note} {extra}" if note else extra
-            else:
-                storage_check = _verify_xlsx_storage(path)
-                if storage_check:
-                    note = f"{note} {storage_check['note']}" if note else storage_check["note"]
-                        
-        bubble_kind = "table" if ext in EXPORT_TABLE_EXTENSIONS else "doc"
-
-        if not os.path.exists(path):
-            return _fail("write_failed")
-
-        if req in ("excel", "csv") and ext == ".txt":
-            msg = ("请求的是表格导出（excel/csv），但结果无法解析为表格结构"
-                   "（缺少表头或列数不一致），已按文本原样保存，未做猜测性拆列。")
-            note = f"{note} {msg}" if note else msg
-            return {
-                "success": False,
-                "path": path,
-                "format": ext,
-                "bubble_kind": "doc",
-                "error_code": "not_tabular",
-                "note": note,
-                "storage_check": storage_check,
-            }
-
-        return {
-            "success": True,
-            "path": path,
-            "format": ext,
-            "bubble_kind": bubble_kind,
-            "note": note,
-            "storage_check": storage_check,
-        }
-    
+                    storage_check = _verify_xlsx_storage(path)
+                    if storage_check:
+                        note = f"{note} {storage_check['note']}" if note else storage_check["note"]
+            bubble_kind = "table" if ext in EXPORT_TABLE_EXTENSIONS else "doc"
+            if not os.path.exists(path):
+                return _fail("write_failed")
+            result = {"success": True, "path": path, "format": ext,
+                      "bubble_kind": bubble_kind, "note": note, "storage_check": storage_check}
+            if cache_key:
+                _dedup_put(cache_key, result)
+                if ext != _resolve_extension(resolved_kind, req):
+                    try:
+                        alias = "c:" + _content_fingerprint(normalized_data, resolved_kind, ext)
+                        _dedup_put(alias, result)
+                    except Exception:
+                        pass
+            return result
     except Exception as e:
         print(f"[FileExporter] 导出失败: {e}")
         traceback.print_exc()
         return _fail("write_failed")
-
-
+    
 def _fail(error_code: str) -> Dict[str, Any]:
     return {
         "success": False,
@@ -332,7 +450,6 @@ def _fail(error_code: str) -> Dict[str, Any]:
         "error_code": error_code,
         "note": None,
     }
-
 
 def _normalize_format(value) -> Optional[str]:
     if value is None:
@@ -548,6 +665,7 @@ def _normalize_export_data(
             obj = _try_json_text(text)
             if obj is not None:
                 return obj, "json"
+        if want_table:
             obj = _try_json_text(text)
             if obj is not None:
                 blocks = _to_blocks(obj)
@@ -559,7 +677,7 @@ def _normalize_export_data(
                 if df is not None:
                     return df, "table"
         return data, "text"
-
+    
     # ---- 原生表格 ----
     if pd is not None and isinstance(data, (pd.DataFrame, pd.Series)):
         blocks = _to_blocks(data)
@@ -640,10 +758,11 @@ def _json_default(o):
 
 # ===================== 写入器 =====================
 def _write_text(path: str, data: Any) -> None:
+    if isinstance(data, str):
+        data = _clean_export_text(data)
     text = _coerce_text(data)
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
-
 
 def _write_json(path: str, data: Any) -> None:
     with open(path, "w", encoding="utf-8") as f:
@@ -695,6 +814,8 @@ def _write_xlsx(path: str, data: Any) -> None:
 
 # ===================== 转换辅助 =====================
 def _coerce_text(data: Any) -> str:
+    if Image is not None and isinstance(data, Image.Image):
+            return f"<PIL.Image.Image size={data.width}x{data.height}>"    
     if pd is not None:
         if isinstance(data, (pd.DataFrame, pd.Series)):
             df = _finalize_df(data)
@@ -883,32 +1004,32 @@ def _is_plausible_header(cells) -> bool:
 
 
 def _extract_table_lines(lines):
-    import re
     parsed = []
     for line in lines:
         cells = line.split()
         parsed.append(len(cells))
-    
+
     if not parsed:
         return []
-    
-    best_start, best_len, best_cols = 0, 0, 0
+
+    best_start, best_len = 0, 0
     cur_start, cur_len = 0, 1
     for i in range(1, len(parsed)):
-        if parsed[i] == parsed[i-1] and parsed[i] >= 2:
+        if parsed[i] == parsed[i - 1] and parsed[i] >= 2:
             cur_len += 1
         else:
             if cur_len > best_len and parsed[cur_start] >= 2:
-                best_start, best_len, best_cols = cur_start, cur_len, parsed[cur_start]
+                best_start, best_len = cur_start, cur_len
             cur_start, cur_len = i, 1
     if cur_len > best_len and parsed[cur_start] >= 2:
         best_start, best_len = cur_start, cur_len
-    
+
     if best_len < 2:
         return []
     return lines[best_start : best_start + best_len]
 
 
+def _try_text_to_dataframe(text):
     if not text or pd is None:
         return None
     stripped = text.strip()
@@ -983,13 +1104,12 @@ def _extract_table_lines(lines):
             pass
 
         try:
-            import io as _io
             lines = stripped.splitlines()
-            table_lines = _extract_table_lines(lines) 
+            table_lines = _extract_table_lines(lines)
             if table_lines and len(table_lines) >= 2:
                 table_text = "\n".join(table_lines)
                 df = pd.read_csv(
-                    _io.StringIO(table_text),
+                    io.StringIO(table_text),
                     sep=r'\s+',
                     engine='python',
                     header=0,
@@ -1001,3 +1121,4 @@ def _extract_table_lines(lines):
             pass
 
         return None
+    return None

@@ -12,20 +12,7 @@ from dataclasses import dataclass, field
 # ============================================================
 # 0. 环境配置
 # ============================================================
-def _env_int(name, default):
-    try:
-        return int(os.environ.get(name, str(default)))
-    except Exception:
-        return int(default)
-
-
-def _env_float(name, default):
-    try:
-        return float(os.environ.get(name, str(default)))
-    except Exception:
-        return float(default)
-
-
+from env_utils import env_int as _env_int, env_float as _env_float
 # ============================================================
 # 1. 上下文预算
 # ============================================================
@@ -150,6 +137,73 @@ def get_kv_wrapup_threshold(n_ctx=None) -> float:
 
 
 # ============================================================
+# 3.5 模板 / 工具 schema 开销在线校准
+# ============================================================
+_OVERHEAD_WINDOW = max(2, _env_int("XLLAMA_OVERHEAD_WINDOW", 12))
+_OVERHEAD_TOOLS = deque(maxlen=_OVERHEAD_WINDOW)
+_OVERHEAD_PLAIN = deque(maxlen=_OVERHEAD_WINDOW)
+
+
+def _default_prompt_overhead(has_tools: bool) -> int:
+    if has_tools:
+        return max(0, _env_int("XLLAMA_TOOLS_OVERHEAD_TOKENS", 1500))
+    return max(0, _env_int("XLLAMA_TEMPLATE_OVERHEAD_TOKENS", 128))
+
+def note_prompt_overhead(messages, prompt_tokens, has_tools=False, has_images=False) -> None:
+    try:
+        pt = int(prompt_tokens)
+    except Exception:
+        return
+    if pt <= 0 or has_images:
+        return
+    try:
+        est = estimate_messages_tokens(messages)
+    except Exception:
+        return
+    overhead = pt - est
+    if overhead < 0:
+        overhead = 0
+    bucket = _OVERHEAD_TOOLS if has_tools else _OVERHEAD_PLAIN
+    bucket.append(overhead)
+
+def get_prompt_overhead(has_tools=False, n_ctx=None) -> int:
+    n_ctx = get_n_ctx() if n_ctx is None else max(512, int(n_ctx))
+    bucket = _OVERHEAD_TOOLS if has_tools else _OVERHEAD_PLAIN
+    val = max(bucket) if bucket else _default_prompt_overhead(has_tools)
+    cap = int(n_ctx * 0.5)
+    return max(0, min(int(val), cap))
+
+# ============================================================
+# 3.6 历史压缩预算
+# ============================================================
+def _safe_prompt_overhead(has_tools, n_ctx) -> int:
+    try:
+        return get_prompt_overhead(has_tools=has_tools, n_ctx=n_ctx)
+    except NameError:
+        return 1500 if has_tools else 128
+
+
+def get_history_budget(n_ctx=None, has_tools=True) -> int:
+    n_ctx = get_n_ctx() if n_ctx is None else max(512, int(n_ctx))
+    base = get_max_prompt_tokens(n_ctx) - _safe_prompt_overhead(has_tools, n_ctx)
+    frac = min(0.95, max(0.20, _env_float("XLLAMA_HISTORY_BUDGET_FRAC", 0.70)))
+    return max(256, int(base * frac))
+
+
+def get_compact_trigger_tokens(n_ctx=None, has_tools=True) -> int:
+    r = min(1.0, max(0.30, _env_float("XLLAMA_COMPACT_TRIGGER", 0.90)))
+    return int(get_history_budget(n_ctx, has_tools) * r)
+
+
+def get_compact_target_tokens(n_ctx=None, has_tools=True) -> int:
+    r = min(0.90, max(0.10, _env_float("XLLAMA_COMPACT_TARGET", 0.45)))
+    return int(get_history_budget(n_ctx, has_tools) * r)
+
+
+def get_summary_max_tokens() -> int:
+    return max(128, _env_int("XLLAMA_SUMMARY_MAX_TOKENS", 512))
+
+# ============================================================
 # 4. 流式钩子
 # ============================================================
 def inject_stream_options(payload: dict) -> dict:
@@ -197,8 +251,7 @@ def _resolve_base_url(server):
         addr = "http://" + addr
     return addr.rstrip("/")
 
-
-def probe_kv_cache_usage(server):
+def _fetch_slots(server, timeout=0.8):
     if server is None:
         return None
     base = _resolve_base_url(server)
@@ -206,11 +259,15 @@ def probe_kv_cache_usage(server):
         return None
     try:
         req = urllib.request.Request(base + "/slots", method="GET")
-        with urllib.request.urlopen(req, timeout=0.8) as r:
-            slots = json.loads(r.read().decode("utf-8", errors="replace"))
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", errors="replace"))
     except Exception:
         return None
-    if not isinstance(slots, list) or not slots:
+    return data if isinstance(data, list) and data else None
+
+def probe_kv_cache_usage(server):
+    slots = _fetch_slots(server)
+    if not slots:
         return None
     ratios = []
     for s in slots:
@@ -225,6 +282,28 @@ def probe_kv_cache_usage(server):
             ratios.append(max(0.0, min(1.0, n_used / n_ctx)))
     return max(ratios) if ratios else None
 
+def probe_slot_ctx(server):
+    slots = _fetch_slots(server, timeout=2.0)
+    if not slots:
+        return 0, 0
+    if _env_int("XLLAMA_STATS_DEBUG", 0):
+        s0 = slots[0] if isinstance(slots[0], dict) else {}
+        print(f"[Stats] slot 字段: {sorted(s0.keys())}")
+        print("[Stats] slot[0] 标量: "
+              f"{ {k: v for k, v in s0.items() if isinstance(v, (int, float, str, bool))} }")
+    ctxs = []
+    for s in slots:
+        if not isinstance(s, dict):
+            continue
+        try:
+            c = int(s.get("n_ctx") or 0)
+        except Exception:
+            c = 0
+        if c > 0:
+            ctxs.append(c)
+    if not ctxs:
+        return 0, 0
+    return min(ctxs), len(slots)
 
 # ============================================================
 # 6. 核心统计类

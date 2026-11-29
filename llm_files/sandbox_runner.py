@@ -22,6 +22,14 @@ def _restore_df(payload_df):
         return None
     import pandas as pd
     import sandbox_codec
+    if isinstance(payload_df, dict) and payload_df.get(sandbox_codec.PIL_MARKER):
+        img = sandbox_codec.decode_result(payload_df)
+        if sandbox_codec.Image is None or not isinstance(img, sandbox_codec.Image.Image):
+            raise RuntimeError("沙箱无法还原图片 df（PIL 缺失或 payload 损坏）")
+        return img
+    obj = sandbox_codec.decode_result(payload_df)
+    if obj is not None:
+        return obj
     df = sandbox_codec.decode_table(payload_df)
     if df is not None:
         return df
@@ -41,6 +49,34 @@ def main():
     payload = json.loads(sys.stdin.read())
     code = payload["code"]
 
+    try:
+        from PIL import Image as _PILImage
+        from PIL import ImageDraw as _PILImageDraw
+        _orig_save = _PILImage.Image.save
+        def _sandbox_disabled_save(self, fp, *args, **kwargs):
+            if not isinstance(fp, io.BytesIO):
+                raise RuntimeError(
+                    "沙箱环境禁止 Image.save() 写磁盘。图片对象需保存到变量 result，"
+                    "调用 export_result 工具导出图片文件。"
+                )
+            return _orig_save(self, fp, *args, **kwargs)
+        _PILImage.Image.save = _sandbox_disabled_save
+    except ImportError:
+        _PILImage = None
+        _PILImageDraw = None
+
+    _DEFAULT_FONT = None
+    try:
+        from PIL import ImageFont as _PILImageFont
+        for _fn in ("msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc"):
+            try:
+                _DEFAULT_FONT = _PILImageFont.truetype(_fn, 24)
+                break
+            except Exception:
+                continue
+    except Exception:
+        _DEFAULT_FONT = None
+        
     import pandas as pd
     import numpy as np
     import math, re, json as _json, datetime, collections, itertools, statistics
@@ -54,12 +90,24 @@ def main():
         "json": _json, "datetime": datetime,
         "collections": collections, "itertools": itertools, "statistics": statistics,
         "df": df, "dfs": dfs, "result": None,
+        "Image": _PILImage, "ImageDraw": _PILImageDraw,
+        "_DEFAULT_FONT": _DEFAULT_FONT,
         "__builtins__": _SAFE_BUILTINS,
     }
+    
+    try:
+        from PIL import Image as _PILImage
+        from PIL import ImageDraw as _PILImageDraw
+        from PIL import ImageFont as _PILImageFont
+        namespace["Image"] = _PILImage
+        namespace["ImageDraw"] = _PILImageDraw
+        namespace["ImageFont"] = _PILImageFont
+    except ImportError:
+        pass    
     if dfs:
         for i, d in enumerate(dfs):
             namespace[f"df{i + 1}"] = d
-
+    
     # 最后一个表达式赋值给 result
     try:
         tree = ast.parse(code)

@@ -96,6 +96,7 @@ _CORE_RULES_TOOL = (
     "但如果要求的是结果、统计、分析、计算或答案，必须通过工具获得结果，不能只给代码。\n"
     "3. 除非在代码块内部，回复中禁止使用任何 Markdown 符号（如 **、#、- 列表等），"
     "只用纯文本和换行，可用「引号」或标点强调。\n"
+    "唯一例外是下文允许的 <mood> 情绪标签。\n"    
     "4. 最终回复中不得包含 <think>、</think> 等思考标记；推理放在内部思考字段，不展示给用户。\n"
     "5. 回复要用自然、口语化的表达。\n"
 )
@@ -115,14 +116,20 @@ _TOOL_RULES = (
     "3. 如果当前上下文已经明确文件编号或文件清单，不需要重复调用 list_cached_files。"
     "只有当用户指向不明确、需要确认有哪些文件或文件状态时，才调用 list_cached_files。\n"
     "4. 图片不能当作文档读取。"
-    "当用户询问图片内容时，"
-    "必须调用 view_cached_image，并把用户意图整理成 question 参数。"
-    "在获得图片分析结果前，禁止声称已经看到图片内容。\n"
-    "5. 用户明确要求保存、导出、存成文件时，必须且只能调用 export_result 工具。"
-    "没有调用工具，文件就没有保存。\n"
+    "当用户询问图片内容时，必须调用 view_cached_image(file_no=N)；"
+    "调用成功后下一轮才能基于图片回答，当前轮禁止声称已看到。"
+    "已注入的图片不要重复 view。\n"
+    "5. 用户明确要求保存、导出、存成文件时，必须且只能调用 export_result。"
+    "没有调用工具，文件就没有保存。默认导出本轮最新结果；"
+    "跨轮保存历史结果必须显式传 result_id。同一轮保存成功后禁止重复调用；"
+    "仅当用户明确要『再存一份』时才传 force_new=true。\n"
     "6. 如果用户质疑回答错误，必须重新调用工具验证并给出正确结果。\n"
+    "7. 需要对图片旋转、裁剪、画框、加文字时调用 image_operate。"
+    "必须先 view 再操作；坐标一律 norm1000（0-1000 相对当前画布），"
+    "禁止 0-1 小数、禁止像素值、禁止 coord_space 字段；"
+    "每次调用从原图重新执行，修正时调整坐标重调。"
+    "结果图注入下一轮后先自检，确认后再 export_result。\n"    
 )
-
 # ================== 工具调用模式：联网搜索纪律 ==================
 
 _WEB_SEARCH_RULES = (
@@ -156,6 +163,28 @@ _THINKING_RULES_TOOL = (
     "6. 最终回复保持口语化、自然，普通问题简短回答，复杂分析可以适度展开。\n"
 )
 
+# ====================================
+
+_MOOD_RULES_TMPL = (
+    "\n情绪气泡：\n"
+    "1. 想表达情绪或吐槽时，可在回复最前面加一个 <mood>短句</mood>，"
+    "系统会把它显示为角色气泡，并从聊天正文里移除。\n"
+    "2. 标签名必须逐字写成 mood，不要改成 emotion、bubble、情绪或其他名字。\n"
+    "3. mood 内只放一句不超过{cap}个字的语气词或吐槽；"
+    "禁止放事实、数字、文件名、来源、结论，也禁止声称已完成任何操作。\n"
+    "4. 正文必须独立完整，不能依赖 mood 才能读懂。\n"
+)
+
+def _get_mood_rules() -> str:
+    if os.environ.get("XLLAMA_MOOD_BUBBLE", "1").strip().lower() in (
+        "0", "false", "no", "off"
+    ):
+        return ""
+    try:
+        cap = max(4, int(os.environ.get("XLLAMA_MOOD_MAX_CHARS", "10")))
+    except Exception:
+        cap = 30
+    return _MOOD_RULES_TMPL.format(cap=cap)
 
 # ================== 旧模型代码块模式：基础规则 ==================
 
@@ -225,6 +254,7 @@ def get_tool_agent_system_prompt(
     base += _TOOL_RULES
     if web_search_enabled:
         base += _WEB_SEARCH_RULES
+    base += _get_mood_rules()
     return base
 
 def get_legacy_code_agent_system_prompt(thinking_mode: bool = False) -> str:

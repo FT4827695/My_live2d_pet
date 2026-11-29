@@ -490,7 +490,7 @@ class ModelRegistry:
                         expressions.append(str(name))
         return expressions
 
-    # ---------------- 动作索引 / 时长（新增） ----------------
+    # ---------------- 动作索引 / 时长 ----------------
     @staticmethod
     def _norm_path(rel: str) -> str:
         return (rel or "").replace("\\", "/").strip().lower()
@@ -517,7 +517,6 @@ class ModelRegistry:
 
     @staticmethod
     def _read_mtn_duration(path: str) -> float:
-        """解析 Cubism2 .mtn 文本，返回时长(秒)；失败返回 0。"""
         try:
             fps = 30.0
             max_len = 0
