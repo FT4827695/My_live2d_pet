@@ -6,14 +6,13 @@ import re
 import time
 import uuid
 import threading
+import math
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 Image.MAX_IMAGE_PIXELS = 200_000_000
 MAX_PIXELS = 64_000_000
 
-WORK_DIR = os.path.join(os.path.abspath(os.path.dirname(__file__)), "_img_workspace") \
-    if os.environ.get("XLLAMA_IMG_WORKSPACE_LOCAL") else \
-    os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__))), "_img_workspace")
+WORK_DIR = os.path.join(os.path.abspath(os.path.dirname(__file__)), "_img_workspace")
 import tempfile
 if os.environ.get("XLLAMA_IMG_WORKSPACE_TEMP", "1").strip().lower() in ("1", "true", "yes", "on"):
     WORK_DIR = os.path.join(tempfile.gettempdir(), "xllama_images")
@@ -24,7 +23,6 @@ _FONT_CACHE = {}
 _FONT_PATH = None
 _FONT_RESOLVED = False
 _CJK_RE = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]")
-COORD_SPACES = ("norm1000", "pixel")
 _ANCHORS = {"tl": "lt", "tm": "mt", "tr": "rt",
             "ml": "lm", "mm": "mm", "mr": "rm",
             "bl": "lb", "bm": "mb", "br": "rb"}
@@ -81,19 +79,22 @@ def ensure_normalized(path):
                 orient = int(im.getexif().get(274, 1) or 1)
             except Exception:
                 orient = 1
-            if orient == 1:
-                return path
+            ext = os.path.splitext(path)[1].lower()
+            if orient == 1 and ext in (".png", ".jpg", ".jpeg", ".bmp", ".gif"):
+                return path            
             fixed = ImageOps.exif_transpose(im)
             if fixed is None:
                 return path
+            if fixed.mode not in ("RGB", "RGBA", "L", "LA", "P"):
+                fixed = fixed.convert("RGB")            
             out = new_path("norm", ".png")
             fixed.save(out, format="PNG")
             if fixed is not im:
                 fixed.close()
             return out
-    except Exception:
+    except Exception as e:
+        print(f"[image_ops] 规范化失败，沿用原图: {e}")
         return path
-
 
 # ---------- 字体 ----------
 def _font_candidates():
@@ -143,9 +144,12 @@ def _nums(value, n, op, field):
         if isinstance(v, bool):
             raise ValueError(f"{op} 的 {field} 元素必须是数字: {value!r}")
         try:
-            out.append(float(v))
+            fv = float(v)
         except Exception:
             raise ValueError(f"{op} 的 {field} 元素必须是数字: {value!r}")
+        if not math.isfinite(fv):
+            raise ValueError(f"{op} 的 {field} 元素必须是有限数字: {value!r}")
+        out.append(fv)        
     return out
 
 
@@ -184,8 +188,8 @@ def to_pixel_box(box, w, h, op, sp, notes):
 
 def to_pixel_xy(xy, w, h, op, sp, notes):
     nums = _nums(xy, 2, op, "xy")
-    _check_norm(nums, op, "xy")
     if sp == "norm1000":
+        _check_norm(nums, op, "xy")
         nums = [nums[0] * w / 1000.0, nums[1] * h / 1000.0]
     x, y = int(round(nums[0])), int(round(nums[1]))
     cx, cy = max(0, min(w - 1, x)), max(0, min(h - 1, y))
@@ -211,11 +215,13 @@ def execute_image_ops(src_path, ops):
             return {"ok": False, "error": f"图片路径不存在: {src_path}"}
         if not isinstance(ops, list) or not ops:
             return {"ok": False, "error": "ops 必须是非空操作数组"}
-        src = Image.open(src_path)
-        img = ImageOps.exif_transpose(src)
-        if img is src:
-            img = src.copy()
-        src.close()
+        with Image.open(src_path) as src:
+            sw, sh = src.size
+            if sw * sh > MAX_PIXELS:
+                return {"ok": False, "error": f"图片像素过大 {sw}x{sh}，超出处理上限"}
+            img = ImageOps.exif_transpose(src)
+            if img is src:
+                img = src.copy()
         img = _replace(img, img.convert("RGB"))
         w, h = img.size
         if w * h > MAX_PIXELS:
@@ -233,21 +239,58 @@ def execute_image_ops(src_path, ops):
                 img = _replace(img, img.rotate(-angle, expand=expand,
                                                resample=Image.Resampling.BICUBIC))
                 w, h = img.size
+                if w * h > MAX_PIXELS:
+                    return {"ok": False, "error": f"旋转后画布过大 {w}x{h}，超出处理上限"}                
                 notes.append(f"rotate 顺时针{angle}°(expand={expand})，当前画布 {w}x{h}")
-            elif op in ("crop", "draw_rect"):
+            elif op in ("crop", "draw_rect", "draw_ellipse"):
                 sp = _space(item, op)
                 box = to_pixel_box(item.get("box"), w, h, op, sp, notes)
                 if op == "crop":
                     img = _replace(img, img.crop(box))
                     w, h = img.size
                     notes.append(f"crop → 当前画布 {w}x{h}（后续坐标相对新画布）")
+                elif op == "draw_ellipse":
+                    outline = item.get("outline", "red")
+                    width = max(1, int(item.get("width", 3)))
+                    ImageDraw.Draw(img).ellipse(box, outline=outline, width=width)
+                    nb = [round(box[0] * 1000 / w), round(box[1] * 1000 / h),
+                          round(box[2] * 1000 / w), round(box[3] * 1000 / h)]
+                    notes.append(f"draw_ellipse 落画 刻度{nb} / 像素{box}")
                 else:
                     outline = item.get("outline", "red")
-                    width = max(1, int(item.get("width", 2)))
+                    width = max(1, int(item.get("width", 3)))
                     ImageDraw.Draw(img).rectangle(box, outline=outline, width=width)
                     nb = [round(box[0] * 1000 / w), round(box[1] * 1000 / h),
                           round(box[2] * 1000 / w), round(box[3] * 1000 / h)]
-                    notes.append(f"draw_rect 落画 刻度{nb} / 像素{box}")                    
+                    notes.append(f"draw_rect 落画 刻度{nb} / 像素{box}")
+            elif op == "draw_polygon":
+                sp = _space(item, op)
+                raw = item.get("points") or []
+                if not raw or len(raw) < 6 or len(raw) % 2:
+                    return {"ok": False,
+                            "error": "draw_polygon 的 points 必须是偶数长度、至少 6 个数字"}
+                nums = _nums(raw, len(raw), op, "points")
+                _check_norm(nums, op, "points")
+                pts = []
+                for k in range(0, len(nums), 2):
+                    px = int(round(nums[k] * w / 1000.0))
+                    py = int(round(nums[k + 1] * h / 1000.0))
+                    pts.append((max(0, min(w - 1, px)), max(0, min(h - 1, py))))
+                outline = item.get("outline", "red")
+                width = max(1, int(item.get("width", 3)))
+                d = ImageDraw.Draw(img)
+                try:
+                    d.polygon(pts, outline=outline, width=width)
+                except TypeError:
+                    d.line(pts + [pts[0]], fill=outline, width=width)
+                xs = [p[0] for p in pts]
+                ys = [p[1] for p in pts]
+                if max(xs) - min(xs) < 1 or max(ys) - min(ys) < 1:
+                    notes.append("draw_polygon 顶点退化，可能无可见输出")                
+                nb = [round(min(xs) * 1000 / w), round(min(ys) * 1000 / h),
+                      round(max(xs) * 1000 / w), round(max(ys) * 1000 / h)]
+                notes.append(f"draw_polygon 落画 {len(pts)} 顶点 外bbox刻度{nb}")
+            
             elif op == "draw_text":
                 sp = _space(item, op)
                 xy = to_pixel_xy(item.get("xy"), w, h, op, sp, notes)
@@ -280,10 +323,12 @@ def execute_image_ops(src_path, ops):
                 dy = max(0, -bb[1]) + min(0, h - bb[3])
                 if dx or dy:
                     xy = [xy[0] + dx, xy[1] + dy]
-                    notes.append(f"draw_text 位置平移 ({dx},{dy}) 以保证完整可见")
+                    notes.append(f"draw_text 位置平移 ({dx},{dy})")
                 d.text(xy, text, fill=fill, font=font, anchor=anchor)
                 bb = d.textbbox(xy, text, font=font, anchor=anchor)
-                notes.append(f"draw_text 字号{size} 锚点{anchor_key} 渲染bbox {list(bb)}")
+                notes.append(f"draw_text 字号{getattr(font, 'size', size)} 锚点{anchor_key} 渲染bbox {list(bb)}")
+                if bb[0] < 0 or bb[1] < 0 or bb[2] > w or bb[3] > h:
+                    notes.append("draw_text 文本超出画布，可能被裁切")
             else:
                 return {"ok": False, "error": f"不支持的图片操作: {op!r}"}
 
@@ -295,7 +340,8 @@ def execute_image_ops(src_path, ops):
         return {"ok": False, "error": f"图片操作参数错误: {e}"}
     except Exception as e:
         import traceback
-        return {"ok": False, "error": f"图片操作异常: {e}\n{traceback.format_exc()}"}
+        print(f"[image_ops] 操作异常: {traceback.format_exc()}")
+        return {"ok": False, "error": f"图片操作异常: {e}"}
     finally:
         if img is not None:
             try:

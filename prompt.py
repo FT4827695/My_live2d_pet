@@ -126,7 +126,7 @@ _TOOL_RULES = (
     "6. 如果用户质疑回答错误，必须重新调用工具验证并给出正确结果。\n"
     "7. 需要对图片旋转、裁剪、画框、加文字时调用 image_operate。"
     "必须先 view 再操作；坐标一律 norm1000（0-1000 相对当前画布），"
-    "禁止 0-1 小数、禁止像素值、禁止 coord_space 字段；"
+    "禁止像素值、禁止 coord_space 字段；"
     "每次调用从原图重新执行，修正时调整坐标重调。"
     "结果图注入下一轮后先自检，确认后再 export_result。\n"    
 )
@@ -138,7 +138,7 @@ _WEB_SEARCH_RULES = (
     "或用户明确要求联网查证时，才调用 web_search。"
     "本地文件问答、数值计算一律禁止搜索；"
     "计算必须走 execute_python_code。\n"
-    "2. 判断信息是否过时以消息中的 <sys_time> 标签为准，不要依赖自身记忆里的日期。\n"
+    "2. 判断信息是否过时以系统提示中的 [系统当前日期] 为准。\n"
     "3. 回答必须基于 web_search 返回的摘要或 read_web_article 返回的正文。"
     "搜索结果与自身知识冲突时，以搜索结果为准，并可简要说明差异。\n"
     "4. 禁止编造搜索结果、标题、内容或 URL。"
@@ -241,6 +241,24 @@ _THINKING_RULES = _THINKING_RULES_TOOL
 def _build_character_prefix() -> str:
     data = _get_effective_character()
     return f"{data['description']} 你叫{data['name']}。"
+
+# ================== 系统日期 ==================
+_DATE_LINE_CACHE = {"date": None, "line": ""}
+
+
+def get_system_date_line() -> str:
+    import time as _time
+    now = _time.localtime()
+    key = (now.tm_year, now.tm_mon, now.tm_mday)
+    if _DATE_LINE_CACHE["date"] == key:
+        return _DATE_LINE_CACHE["line"]
+    weekdays = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+    line = (f"[系统当前日期：{now.tm_year}-{now.tm_mon:02d}-{now.tm_mday:02d} "
+            f"{weekdays[now.tm_wday]}]（时效判断以此为准；"
+            f"具体时间须调用 get_current_time。）")
+    _DATE_LINE_CACHE["date"] = key
+    _DATE_LINE_CACHE["line"] = line
+    return line
 
 # ================== 对外核心接口 ==================
 

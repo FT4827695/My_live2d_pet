@@ -5,9 +5,24 @@ from io import BytesIO
 from PIL import Image, ImageOps
 
 from env_utils import env_int
+import math
 
-DEFAULT_MAX_SIZE = 1024   # 图片最长边上限
-JPEG_QUALITY = 85
+DEFAULT_MAX_SIZE = 1024
+JPEG_QUALITY = 95
+VISION_TARGET_TOKENS = 1024
+PATCH_FACTOR = 28
+
+def resize_for_vision(img, target_tokens=None, factor=PATCH_FACTOR):
+    if target_tokens is None:
+        target_tokens = env_int("XLLAMA_VISION_TARGET_TOKENS", VISION_TARGET_TOKENS)
+    w, h = img.size
+    cur = (w * h) / float(factor * factor)
+    if cur <= target_tokens:
+        return img
+    scale = math.sqrt(target_tokens / cur)
+    nw = max(factor, int(round(w * scale / factor)) * factor)
+    nh = max(factor, int(round(h * scale / factor)) * factor)
+    return img.resize((nw, nh), Image.Resampling.LANCZOS)
 
 def resize_image(img, max_size=DEFAULT_MAX_SIZE):
     if max(img.size) <= max_size:
@@ -20,18 +35,29 @@ def resize_image(img, max_size=DEFAULT_MAX_SIZE):
 
 
 def encode_pil_image(pil_img, max_size=None):
-    if max_size is None:
-        max_size = env_int("XLLAMA_VISION_MAX_SIZE", DEFAULT_MAX_SIZE)
     src = ImageOps.exif_transpose(pil_img)
     owns_src = src is not pil_img
-    resized = resize_image(src, max_size)
+    explicit = os.environ.get("XLLAMA_VISION_MAX_SIZE", "").strip()
+    if max_size is not None:
+        resized = resize_image(src, int(max_size))
+    elif explicit:
+        resized = resize_image(src, int(explicit))
+    else:
+        resized = resize_for_vision(src)
     owns_resized = resized is not src
     converted = resized.convert("RGB")
     buffer = BytesIO()
     try:
-        converted.save(buffer, format="JPEG", quality=JPEG_QUALITY)
+        fmt = os.environ.get("XLLAMA_VISION_FORMAT", "png").strip().lower()
+        if fmt in ("jpg", "jpeg"):
+            converted.save(buffer, format="JPEG",
+                           quality=env_int("XLLAMA_VISION_JPEG_QUALITY", JPEG_QUALITY))
+            mime = "image/jpeg"
+        else:
+            converted.save(buffer, format="PNG", compress_level=1)
+            mime = "image/png"
         data = base64.b64encode(buffer.getvalue()).decode("utf-8")
-        return f"data:image/jpeg;base64,{data}"
+        return f"data:{mime};base64,{data}"    
     finally:
         buffer.close()
         converted.close()

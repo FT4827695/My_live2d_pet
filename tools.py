@@ -9,8 +9,6 @@ import math
 from services import CodeExecutor
 from protocol_guard import PROTOCOL_LEAK_RE as _PROTOCOL_LEAK_RE
 
-import tempfile
-
 # ==================== 1. 工具 Schema 定义 ====================
 
 def get_execute_code_tool_schema():
@@ -239,13 +237,16 @@ def get_image_operate_tool_schema():
                 "坐标协议：box/xy 一律使用 0-1000 归一化刻度（语义等同 bbox_2d），"
                 "左上原点，x 向右 y 向下，相对当前画布。"
                 "禁止输出像素坐标，禁止输出 coord_space 字段。"
-                "视觉判断的精确值无需取整到 10 或 100 的倍数，禁止为保险取 0 或 1000。\n"
+                "视觉判断给出精确整数刻度（如 129、532），禁止取整到 5、10 或 100 的倍数禁止为保险取 0 或 1000。\n"
                 "ops 按顺序执行；每次调用都从原图重新开始（修正=调整坐标重新调用，不是在上一结果上叠加）。\n"
                 "rotate: {op:'rotate',angle:数字(正数=顺时针),expand:bool(默认true,扩展画布防裁切)}\n"
                 "crop: {op:'crop',box:[x1,y1,x2,y2]} 裁剪后后续坐标相对新画布\n"
                 "draw_rect: {op:'draw_rect',box:[x1,y1,x2,y2],outline:'red',width:3}\n"
                 "draw_text: {op:'draw_text',xy:[x,y],text:'文字',fill:'red',size:24,"
                 "anchor:'tl/tm/tr/ml/mm/mr/bl/bm/br'(默认tl)} 系统自动测量文本、溢出自动缩字号并保证可见。\n"
+                "形状默认矩形，使用 draw_rect；多边形/沿轮廓描边使用 draw_polygon。"
+                "draw_ellipse: {op:'draw_ellipse',box:[x1,y1,x2,y2],outline:'red',width:3} 椭圆内切于 box。\n"
+                "draw_polygon: {op:'draw_polygon',points:[x1,y1,x2,y2,…],outline:'red',width:3} 闭合多边形，顶点按顺序。\n"
                 "返回结果编号与新旧画布尺寸；结果图注入下一轮供自检，确认后 export_result(result_id=编号) 保存。"
             ),
             "parameters": {
@@ -261,11 +262,16 @@ def get_image_operate_tool_schema():
                             "type": "object",
                             "properties": {
                                 "op": {"type": "string",
-                                       "enum": ["rotate", "crop", "draw_rect", "draw_text"]},
+                                       "enum": ["rotate", "crop", "draw_rect", "draw_text",
+                                                "draw_ellipse", "draw_polygon"]},
                                 "box": {"type": "array",
                                         "items": {"type": "number"},
                                         "minItems": 4, "maxItems": 4,
-                                        "description": "crop/draw_rect 必填，[x1,y1,x2,y2]"},
+                                        "description": "crop/draw_rect/draw_ellipse 必填，[x1,y1,x2,y2]"},
+                                "points": {"type": "array",
+                                           "items": {"type": "number"},
+                                           "minItems": 6, "maxItems": 400,
+                                           "description": "draw_polygon 必填，[x1,y1,x2,y2,…] 闭合多边形顶点，0-1000 刻度"},
                                 "xy": {"type": "array",
                                        "items": {"type": "number"},
                                        "minItems": 2, "maxItems": 2,
@@ -288,6 +294,26 @@ def get_image_operate_tool_schema():
                     },
                 },
                 "required": ["file_no", "ops"],
+                "additionalProperties": False
+            }
+        }
+    }
+
+def get_current_time_tool_schema():
+    return {
+        "type": "function",
+        "function": {
+            "name": "get_current_time",
+            "strict": True,
+            "description": (
+                "查询当前系统的具体时间（含时区与时分秒）。"
+                "仅当明确询问时间、或任务需要小时级精度时调用；"
+                "日期/星期/时效判断直接用系统提示中的 [系统当前日期]，无需调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
                 "additionalProperties": False
             }
         }
@@ -379,7 +405,8 @@ class ToolLoopDriver:
             return None, f"参数 'page' 必须大于等于 1，当前值为 {page}。"
         return page, None
 
-    _IMG_OPS = ("rotate", "crop", "draw_rect", "draw_text")
+    _IMG_OPS = ("rotate", "crop", "draw_rect", "draw_text",
+                "draw_ellipse", "draw_polygon")    
     _IMG_ANCHORS = ("tl", "tm", "tr", "ml", "mm", "mr", "bl", "bm", "br")
 
     @staticmethod
@@ -525,7 +552,9 @@ class ToolLoopDriver:
             if not isinstance(identifier, str) or not identifier.strip():
                 return None, "缺少必填参数 'identifier'，或 'identifier' 为空。"
             return {"identifier": identifier.strip()}, None
-
+        elif func_name == "get_current_time":
+            return {}, None
+    
         elif func_name == "image_operate":
             file_no = args.get("file_no")
             ops = args.get("ops")
@@ -546,7 +575,8 @@ class ToolLoopDriver:
                 op = x.get("op")
                 if op not in ToolLoopDriver._IMG_OPS:
                     return None, (f"不支持的 op: {op!r}，"
-                                  f"只允许 rotate/crop/draw_rect/draw_text")
+                                  f"只允许 rotate/crop/draw_rect/draw_text/"
+                                  f"draw_ellipse/draw_polygon")
                 if "coord_space" in x:
                     dropped.append(x.get("coord_space"))
                 item = {k: v for k, v in x.items() if k != "coord_space"}
@@ -564,7 +594,7 @@ class ToolLoopDriver:
                     if "expand" in item and not isinstance(item["expand"], bool):
                         return None, "rotate 的 expand 必须是布尔值"
 
-                elif op in ("crop", "draw_rect"):
+                elif op in ("crop", "draw_rect", "draw_ellipse"):
                     nums, e = ToolLoopDriver._img_nums(item.get("box"), 4)
                     if e:
                         return None, (f"{op} 的 box {e}；"
@@ -573,11 +603,11 @@ class ToolLoopDriver:
                     if rng:
                         return None, rng
                     item["box"] = nums
-                    if op == "draw_rect":
+                    if op in ("draw_rect", "draw_ellipse"):
                         e = ToolLoopDriver._img_opt_int(item, "width", op, 1)
                         if e:
                             return None, e
-
+                    
                 elif op == "draw_text":
                     nums, e = ToolLoopDriver._img_nums(item.get("xy"), 2)
                     if e:
@@ -598,9 +628,25 @@ class ToolLoopDriver:
                     e = ToolLoopDriver._img_opt_int(item, "size", op, 8)
                     if e:
                         return None, e
-
+                elif op == "draw_polygon":
+                    raw = item.get("points")
+                    if not isinstance(raw, (list, tuple)) or len(raw) < 6 or len(raw) % 2:
+                        return None, ("draw_polygon 的 points 必须是偶数长度、"
+                                      "至少 6 个数字的数组 [x1,y1,x2,y2,…]")
+                    if len(raw) > 400:
+                        return None, "draw_polygon 的 points 最多 400 个数字（200 个顶点）"
+                    nums, e = ToolLoopDriver._img_nums(raw, len(raw))
+                    if e:
+                        return None, f"draw_polygon 的 points {e}"
+                    rng = ToolLoopDriver._img_norm_range(nums, op, "points")
+                    if rng:
+                        return None, rng
+                    item["points"] = nums
+                    e = ToolLoopDriver._img_opt_int(item, "width", op, 1)
+                    if e:
+                        return None, e
                 clean_ops.append(item)
-
+            
             if dropped:
                 print(f"[image_operate] 忽略模型自述 coord_space={dropped}，统一按 norm1000")
             return {"file_no": file_no, "ops": clean_ops}, None
@@ -641,8 +687,10 @@ class ToolLoopDriver:
             if estimate_messages_tokens(messages) <= limit:
                 return
             keep = max(64, int(os.environ.get("XLLAMA_LOOP_TRIM_KEEP", "200")))
-            for m in messages:
-                if m.get("role") != "tool":
+            last_tool = max((i for i, m in enumerate(messages)
+                             if m.get("role") == "tool"), default=-1)
+            for mi, m in enumerate(messages):
+                if m.get("role") != "tool" or mi == last_tool:
                     continue
                 c = m.get("content")
                 if not isinstance(c, str) or len(c) <= keep + 60:
@@ -657,40 +705,608 @@ class ToolLoopDriver:
         except Exception:
             pass
 
+    def _visual_manifest(self, message_processor):
+        paths = getattr(message_processor, "active_image_paths", None) or []
+        if not paths:
+            return ""
+        pool = getattr(message_processor, "cache_pool", None)
+        rev = {}
+        if pool is not None:
+            try:
+                for k in pool.keys():
+                    e = pool.get(k)
+                    if e and e.get("type") == "image" and isinstance(e.get("data"), str):
+                        rev[e["data"]] = k
+            except Exception:
+                pass
+        cand = {}
+        for c in (getattr(message_processor, "_export_candidates", None) or []):
+            if isinstance(c, dict) and c.get("kind") == "image" and isinstance(c.get("data"), str):
+                cand[c["data"]] = c.get("id")
+        parts = []
+        for i, p in enumerate(paths, 1):
+            if p in rev:
+                parts.append(f"图{i}=原图(文件{rev[p]})")
+            elif p in cand:
+                parts.append(f"图{i}=编辑结果#{cand[p]}")
+            else:
+                parts.append(f"图{i}=图片")
+        return ("\n[视觉输入清单] " + "，".join(parts) +
+                "。自检=最后一张编辑结果与对应原图逐目标对照（边界完整、无多余框）。"
+                "文件清单里的[未注入]是本轮开始时的快照，以本清单为准。")
+
+    @staticmethod
+    def _parse_bbox_json(text):
+        if not text:
+            return []
+        t = str(text).strip()
+        if t.startswith("```"):
+            t = re.sub(r"^```[a-zA-Z]*\s*", "", t)
+            t = re.sub(r"```\s*$", "", t)
+        m = re.search(r"\[[\s\S]*\]", t)
+        if not m:
+            return []
+        try:
+            obj = json.loads(m.group(0))
+        except Exception:
+            return []
+        if isinstance(obj, dict):
+            obj = [obj]
+        if not isinstance(obj, list):
+            return []
+        out = []
+        for it in obj:
+            if isinstance(it, dict):
+                b = it.get("bbox_2d") or it.get("box") or it.get("bbox")
+            else:
+                b = it
+            if isinstance(b, (list, tuple)) and len(b) == 4:
+                try:
+                    nums = [float(v) for v in b]
+                except Exception:
+                    continue
+                if (all(0 <= v <= 1000 for v in nums)
+                        and nums[2] > nums[0] and nums[3] > nums[1]):
+                    out.append(nums)
+        return out
+
+    # ---------- 泛化校验 ----------
+    _ANNOT_OPS = ("draw_rect", "draw_ellipse", "draw_polygon")
+    _AUTO_REFINE_OPS = ("draw_rect", "draw_ellipse")
+
+    _VERIFY_MEM = {}
+
+    def _verify_state(self, message_processor, file_no):
+        key = (id(message_processor), getattr(message_processor, "_turn_index", 0), int(file_no))
+        st = self._VERIFY_MEM.get(key)
+        if st is None:
+            if len(self._VERIFY_MEM) > 64:
+                self._VERIFY_MEM.clear()
+            st = self._VERIFY_MEM[key] = {
+                "last_ref": None, "refines": 0, "terminal": False}
+        return st
+
+    @staticmethod
+    def _annot_bbox(item):
+        op = item.get("op")
+        if op in ("draw_rect", "draw_ellipse"):
+            b = item.get("box")
+            return list(b) if b else None
+        if op == "draw_polygon":
+            pts = item.get("points") or []
+            if len(pts) < 6:
+                return None
+            xs, ys = pts[0::2], pts[1::2]
+            return [min(xs), min(ys), max(xs), max(ys)]
+        return None
+    
+    _VERIFY_GRID = 96
+
+    @staticmethod
+    def _region_iou(a, b):
+        ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+        ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+        iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+        inter = iw * ih
+        ua = (max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+              + max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1]) - inter)
+        return inter / ua if ua > 0 else 0.0
+
+    @classmethod
+    def _build_frame_track(cls, w0, h0, ops):
+        import math as _m
+        track = []
+        w, h = float(w0), float(h0)
+        cur_map = lambda box: box
+        for item in ops:
+            op = item.get("op")
+            track.append({"op": op, "frame": (w, h), "map": cur_map,
+                          "valid": cur_map is not None and w > 0 and h > 0})
+            if op == "rotate":
+                ang = float(item.get("angle", 0.0))
+                expand = bool(item.get("expand", True))
+                th = _m.radians(ang)
+                c, s = _m.cos(th), _m.sin(th)
+                if expand:
+                    xs, ys = [], []
+                    for px, py in ((0.0, 0.0), (w, 0.0), (w, h), (0.0, h)):
+                        u, v = px - w / 2.0, py - h / 2.0
+                        xs.append(u * c - v * s)
+                        ys.append(u * s + v * c)
+                    nw = int(_m.ceil(max(xs)) - _m.floor(min(xs)))
+                    nh = int(_m.ceil(max(ys)) - _m.floor(min(ys)))
+                else:
+                    nw, nh = round(w), round(h)
+                cx, cy, nx, ny = w / 2.0, h / 2.0, nw / 2.0, nh / 2.0
+                prev = cur_map
+                if prev is None:
+                    cur_map = None
+                else:
+                    def rot_map(box, _p=prev, _c=c, _s=s,
+                                _cx=cx, _cy=cy, _nx=nx, _ny=ny):
+                        pts = []
+                        for px, py in ((box[0], box[1]), (box[2], box[1]),
+                                       (box[0], box[3]), (box[2], box[3])):
+                            u, v = px - _cx, py - _cy
+                            u2 = u * _c - v * _s      # 正角=顺时针（y 向下坐标系）
+                            v2 = u * _s + v * _c
+                            pts.append((u2 + _nx, v2 + _ny))
+                        xs = [p[0] for p in pts]
+                        ys = [p[1] for p in pts]
+                        return [min(xs), min(ys), max(xs), max(ys)]
+                    cur_map = rot_map
+                w, h = float(nw), float(nh)
+            elif op == "crop":
+                nums = item.get("box") or [0, 0, 1000, 1000]
+                px = [nums[0] * w / 1000.0, nums[1] * h / 1000.0,
+                      nums[2] * w / 1000.0, nums[3] * h / 1000.0]
+                x1, y1, x2, y2 = (int(round(v)) for v in px)
+                x1, x2 = sorted((x1, x2))
+                y1, y2 = sorted((y1, y2))
+                x1, x2 = max(0, min(int(w), x1)), max(0, min(int(w), x2))
+                y1, y2 = max(0, min(int(h), y1)), max(0, min(int(h), y2))
+                nw, nh = x2 - x1, y2 - y1
+                if nw < 1 or nh < 1 or cur_map is None:
+                    cur_map = None
+                    w, h = 0.0, 0.0
+                else:
+                    prev = cur_map
+                    def crop_map(box, _p=prev, _x1=x1, _y1=y1):
+                        b = _p(box)
+                        return [b[0] - _x1, b[1] - _y1, b[2] - _x1, b[3] - _y1]
+                    cur_map = crop_map
+                    w, h = float(nw), float(nh)
+        return track
+
+    @classmethod
+    def _shape_mask(cls, item, grid=None):
+        g = grid or cls._VERIFY_GRID
+        import numpy as _np
+        m = _np.zeros((g, g), dtype=_np.uint8)
+        op = item.get("op")
+        if op in ("draw_rect", "draw_ellipse"):
+            b = item.get("box") or [0, 0, 0, 0]
+            x1, y1, x2, y2 = [v * g / 1000.0 for v in b]
+            if op == "draw_rect":
+                m[max(0, int(y1)):min(g, int(y2) + 1),
+                  max(0, int(x1)):min(g, int(x2) + 1)] = 1
+            else:
+                cy, cx = (y1 + y2) / 2, (x1 + x2) / 2
+                ry, rx = max(1e-6, (y2 - y1) / 2), max(1e-6, (x2 - x1) / 2)
+                yy, xx = _np.mgrid[0:g, 0:g]
+                m[(((yy + 0.5 - cy) / ry) ** 2 +
+                   ((xx + 0.5 - cx) / rx) ** 2) <= 1.0] = 1
+        elif op == "draw_polygon":
+            pts = item.get("points") or []
+            if len(pts) < 6:
+                return None
+            poly = [(pts[i] * g / 1000.0, pts[i + 1] * g / 1000.0)
+                    for i in range(0, len(pts) - 1, 2)]
+            try:
+                from PIL import Image as _PIL, ImageDraw as _PD
+                im = _PIL.new("L", (g, g), 0)
+                _PD.Draw(im).polygon(poly, fill=1)
+                m = _np.asarray(im, dtype=_np.uint8)
+            except Exception:
+                return None
+        else:
+            return None
+        return m
+
+    @classmethod
+    def _shape_coverage(cls, item, ref_box, grid=None):
+        m = cls._shape_mask(item, grid)
+        if m is None:
+            return None
+        g = grid or cls._VERIFY_GRID
+        import numpy as _np
+        x1, y1, x2, y2 = [v * g / 1000.0 for v in ref_box]
+        ref = _np.zeros((g, g), dtype=_np.uint8)
+        ref[max(0, int(y1)):min(g, int(y2) + 1),
+            max(0, int(x1)):min(g, int(x2) + 1)] = 1
+        ra = int(ref.sum())
+        return float((m & ref).sum()) / ra if ra > 0 else None
+
+    @classmethod
+    def _merge_refs(cls, ref1, ref2):
+        if not ref2 or len(ref1) != len(ref2):
+            return ref1, "count_mismatch_keep_first"
+        used, pairs = set(), []
+        for b in ref1:
+            best, bi = -1.0, None
+            for i, r in enumerate(ref2):
+                if i in used:
+                    continue
+                v = cls._region_iou(b, r)
+                if v > best:
+                    best, bi = v, i
+            if bi is not None:
+                used.add(bi)
+                pairs.append((b, ref2[bi], best))
+        if len(pairs) != len(ref1):
+            return ref1, "match_fail_keep_first"
+        mean = sum(p[2] for p in pairs) / len(pairs)
+        if mean >= 0.9:
+            return ref1, "agree"
+        if mean < 0.6:
+            return ref1, "strong_disagree_keep_first"
+        merged = []
+        for b, r, _v in pairs:
+            u = [min(b[0], r[0]), min(b[1], r[1]),
+                 max(b[2], r[2]), max(b[3], r[3])]
+            area_b = max(1e-9, (b[2] - b[0]) * (b[3] - b[1]))
+            area_u = (u[2] - u[0]) * (u[3] - u[1])
+            merged.append(b if area_u > 1.35 * area_b else u)  # 扩张封顶
+        return merged, "merged"
+    
+    def _verify_ops_sequence(self, file_no, ops, img_path, meta, message_processor):
+        skip = ("", meta, {"refined": False, "terminal": False})
+        if os.environ.get("XLLAMA_IMG_VERIFY", "1").strip().lower() not in ("1", "true", "yes", "on"):
+            return skip
+        engine = getattr(self.pet, "llm_engine", None)
+        mmproj = getattr(engine, "mmproj_path", None)
+        if engine is None or not mmproj or not os.path.exists(mmproj):
+            return skip
+        origin = meta.get("origin_size")
+        if not origin:
+            return skip
+        w0, h0 = float(origin[0]), float(origin[1])
+        track = self._build_frame_track(w0, h0, ops)
+        targets = [i for i, t in enumerate(track)
+                   if t["valid"] and ops[i].get("op") in self._ANNOT_OPS]
+        if not targets:
+            return skip
+        st = self._verify_state(message_processor, file_no)
+        if st["terminal"]:
+            return (f"\n[系统校验] 本轮该图已完成终局修正，请直接调用 export_result "
+                    f"保存最新编号结果，禁止重复重画。",
+                    meta, {"refined": False, "terminal": True})
+        user_req = str(getattr(message_processor, "_last_user_msg", "") or "").strip()
+        prompt = (
+            "视觉定位任务：找出指令所指的目标，输出每个目标的 bounding box。\n"
+            + (f"用户指令：{user_req[:120]}\n" if user_req else "")
+            + '只输出 JSON 数组，元素形如 {"bbox_2d":[x1,y1,x2,y2]}；'
+            "坐标为 0-1000 归一化（相对整张图，左上原点），"
+            "给精确整数值（如 129、532）。"
+        )
+        try:
+            thr = float(os.environ.get("XLLAMA_IMG_VERIFY_PASS_IOU", "0.9"))
+            contain_thr = float(os.environ.get("XLLAMA_IMG_VERIFY_CONTAIN_THR", "0.9"))
+            max_refine = max(1, int(os.environ.get("XLLAMA_IMG_VERIFY_MAX_REFINE", "2")))
+            pad = float(os.environ.get("XLLAMA_IMG_ELLIPSE_PAD", "1.10"))
+        except Exception:
+            thr, contain_thr, max_refine, pad = 0.9, 0.9, 2, 1.10
+        contain_mode = bool(re.search(
+            r"完整|全部|包括",
+            user_req or "")) and os.environ.get(
+            "XLLAMA_IMG_VERIFY_CONTAIN", "1").strip().lower() in ("1", "true", "yes", "on")
+
+        def _clean_call():
+            resp = engine.generate(
+                [{"role": "user", "content": prompt}],
+                image_paths=[img_path], tools=None, return_raw_dict=True,
+                max_tokens_override=512, enable_thinking_override=False,
+            ) or {}
+            return self._parse_bbox_json(resp.get("content", ""))
+
+        try:
+            ref = _clean_call()
+        except Exception as e:
+            print(f"[ImgVerify] 干净定位调用失败，跳过校验: {e}")
+            return skip
+        if not ref:
+            print("[ImgVerify] 参考框解析为空，跳过校验")
+            return skip
+
+        def ref_in_frame(t, refv):
+            w, h = t["frame"]
+            out = []
+            for b in refv:
+                px0 = [b[0] * w0 / 1000.0, b[1] * h0 / 1000.0,
+                       b[2] * w0 / 1000.0, b[3] * h0 / 1000.0]
+                px1 = t["map"](px0)
+                out.append([px1[0] * 1000.0 / w, px1[1] * 1000.0 / h,
+                            px1[2] * 1000.0 / w, px1[3] * 1000.0 / h])
+            return out
+
+        def group_stats(refv):
+            groups = {}
+            for i in targets:
+                groups.setdefault(id(track[i]["map"]), []).append(i)
+            out = []
+            for gkey, idxs in groups.items():
+                frame = track[idxs[0]]["frame"]
+                ref_f = ref_in_frame(track[idxs[0]], refv)
+                drawn_items = [(i, self._annot_bbox(ops[i])) for i in idxs
+                               if self._annot_bbox(ops[i])]
+                used, matched = set(), {}
+                for (i, d) in drawn_items:
+                    best, bi = -1.0, None
+                    for k, r in enumerate(ref_f):
+                        if k in used:
+                            continue
+                        v = self._region_iou(d, r)
+                        if v > best:
+                            best, bi = v, k
+                    if bi is not None:
+                        used.add(bi)
+                        matched[i] = (best, ref_f[bi])
+                ious = [v for v, _ in matched.values()]
+                mean_iou = sum(ious) / len(ious) if ious else 0.0
+                out.append({"key": gkey, "frame": frame, "idxs": idxs, "ref_f": ref_f,
+                            "drawn": drawn_items, "matched": matched,
+                            "mean_iou": mean_iou})
+            return out
+
+        stats0 = group_stats(ref)
+        need_second = any(
+            (len(g["drawn"]) != len(g["ref_f"]))
+            or (thr - 0.1 <= g["mean_iou"] <= thr + 0.15)
+            for g in stats0)
+        if need_second and os.environ.get(
+                "XLLAMA_IMG_VERIFY_ENSEMBLE", "1").strip().lower() in ("1", "true", "yes", "on"):
+            try:
+                ref2 = _clean_call()
+            except Exception as e:
+                print(f"[ImgVerify] 第二次定位调用失败，保留第一参考: {e}")
+                ref2 = []
+            if ref2:
+                ref, tag = self._merge_refs(ref, ref2)
+                print(f"[ImgVerify] 参考共识: {tag}")
+                if tag == "merged":
+                    stats0 = group_stats(ref)
+        oscillation = False
+        if st["last_ref"] and st["refines"] >= 1:
+            _, agree_tag = self._merge_refs(ref, st["last_ref"])
+            oscillation = (agree_tag == "agree")
+        st["last_ref"] = ref
+        # ---- 逐组决策 ----
+        group_dec, stats_lines = {}, []
+        for g in stats0:
+            gkey = g["key"]
+            frame, idxs, ref_f = g["frame"], g["idxs"], g["ref_f"]
+            cdr, crd = [], []
+            for (i, d) in g["drawn"]:
+                if i not in g["matched"]:
+                    continue
+                r = g["matched"][i][1]
+                ix1, iy1 = max(d[0], r[0]), max(d[1], r[1])
+                ix2, iy2 = min(d[2], r[2]), min(d[3], r[3])
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                cdr.append(inter / max(1e-9, (r[2] - r[0]) * (r[3] - r[1])))
+                crd.append(inter / max(1e-9, (d[2] - d[0]) * (d[3] - d[1])))
+            min_cdr = min(cdr) if cdr else 0.0
+            min_crd = min(crd) if crd else 0.0
+            count_bad = len(g["drawn"]) != len(ref_f)
+            h4_bad = False
+            for (i, d) in g["drawn"]:
+                if i in g["matched"] and ops[i].get("op") != "draw_rect":
+                    cov = self._shape_coverage(ops[i], g["matched"][i][1])
+                    if cov is not None and cov < 0.6:
+                        h4_bad = True
+            line = (f"frame{int(frame[0])}x{int(frame[1])} IoU={g['mean_iou']:.2f} "
+                    f"drawn={len(g['drawn'])}/ref={len(ref_f)} "
+                    f"cdr={min_cdr:.2f} crd={min_crd:.2f}")
+            failed = (count_bad or g["mean_iou"] < thr or h4_bad
+                      or (contain_mode and min_cdr < contain_thr))
+            if not failed:
+                group_dec[gkey] = None
+                stats_lines.append(line + " → pass")
+                continue
+            if oscillation and not count_bad:
+                mode = "union"
+            elif count_bad or g["mean_iou"] < 0.3:
+                mode = "ref"
+            elif min_cdr < contain_thr:
+                mode = "union"
+            else:
+                mode = "ref"
+            group_dec[gkey] = {"mode": mode, "idxs": idxs,
+                                "mean_iou": g["mean_iou"], "count_bad": count_bad}
+            line += f" → {mode}"
+            stats_lines.append(line)
+        failed_groups = {f: d for f, d in group_dec.items() if d}
+        if not failed_groups:
+            return (f"\n[系统校验] 干净定位复核通过："
+                    + "；".join(stats_lines) + ".",
+                    meta, {"refined": False, "terminal": st["terminal"]})
+        is_final = oscillation or (st["refines"] + 1 >= max_refine)
+        if is_final:
+            for d in failed_groups.values():
+                if not d["count_bad"]:
+                    d["mode"] = "union"
+            st["terminal"] = True
+        fail_idx = set()
+        for d in failed_groups.values():
+            fail_idx.update(d["idxs"])
+        # ---- 重建 ops ----
+        new_ops, inserted, poly_warn, capped = [], set(), False, False
+        for i, o in enumerate(ops):
+            opname = o.get("op")
+            if i not in fail_idx or opname not in self._AUTO_REFINE_OPS:
+                if i in fail_idx and opname == "draw_polygon":
+                    poly_warn = True
+                new_ops.append(o)
+                continue
+            gkey = id(track[i]["map"])
+            dec = group_dec.get(gkey)
+            if dec is None:
+                new_ops.append(o)
+                continue
+            if dec["mode"] == "ref":
+                if gkey in inserted:
+                    continue
+                inserted.add(gkey)
+                for r in ref_in_frame(track[i], ref):
+                    cx, cy = (r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0
+                    hw = (r[2] - r[0]) / 2.0 * (pad if opname == "draw_ellipse" else 1.0)
+                    hh = (r[3] - r[1]) / 2.0 * (pad if opname == "draw_ellipse" else 1.0)
+                    new_ops.append({"op": opname,
+                                    "box": [round(max(0.0, cx - hw), 1),
+                                            round(max(0.0, cy - hh), 1),
+                                            round(min(1000.0, cx + hw), 1),
+                                            round(min(1000.0, cy + hh), 1)],
+                                    "outline": o.get("outline", "red"),
+                                    "width": o.get("width", 3)})
+                continue
+            d = self._annot_bbox(o)
+            rbox = None
+            for g in stats0:
+                if i in g["matched"]:
+                    rbox = g["matched"][i][1]
+                    break
+            if not d or not rbox:
+                new_ops.append(o)
+                continue
+            u = [min(d[0], rbox[0]), min(d[1], rbox[1]),
+                 max(d[2], rbox[2]), max(d[3], rbox[3])]
+            if opname == "draw_ellipse":
+                cx, cy = (u[0] + u[2]) / 2.0, (u[1] + u[3]) / 2.0
+                hw, hh = (u[2] - u[0]) / 2.0 * pad, (u[3] - u[1]) / 2.0 * pad
+                u = [cx - hw, cy - hh, cx + hw, cy + hh]
+            da = max(1e-9, (d[2] - d[0]) * (d[3] - d[1]))
+            ua = max(0.0, u[2] - u[0]) * max(0.0, u[3] - u[1])
+            if ua <= 1.6 * da:
+                no = dict(o)
+                no["box"] = [round(max(0.0, u[0]), 1), round(max(0.0, u[1]), 1),
+                             round(min(1000.0, u[2]), 1), round(min(1000.0, u[3]), 1)]
+                new_ops.append(no)
+            else:
+                capped = True
+                new_ops.append(o)
+        ok2, meta2, log2 = message_processor._run_image_ops(file_no=file_no, ops=new_ops)
+        if not ok2 or not meta2:
+            print(f"[ImgVerify] 修正重画失败，保留原结果: {log2}")
+            return (f"\n[系统校验] 复核发现偏差（{'；'.join(stats_lines)}），自动修正失败，请人工核对。",
+                    meta, {"refined": False, "terminal": st["terminal"]})
+        paths = message_processor.active_image_paths
+        old = meta.get("result_path")
+        if old in paths:
+            paths.remove(old)
+        newp = meta2["result_path"]
+        if newp not in paths:
+            paths.append(newp)
+        message_processor._prune_image_workspace()
+        st["refines"] += 1
+        print(f"[ImgVerify] 已自动修正(第{st['refines']}次"
+              f"{'/终局' if st['terminal'] else ''})：{'；'.join(stats_lines)} "
+              f"→ 重画 #{meta2['candidate_id']}")
+        warn = ""
+        if poly_warn:
+            warn += " 注意：多边形轮廓无法自动修正，请手动调整 points 顶点。"
+        if capped:
+            warn += " 注意：个别框因扩张封顶未自动修正，请人工核对。"
+        if st["terminal"]:
+            note = (f"\n[系统校验] 终局修正完成（{'；'.join(stats_lines)}），"
+                    f"新结果编号 #{meta2['candidate_id']}（旧编号已作废）。{warn}"
+                    f"本轮最后一次修正：请直接调用 export_result(result_id={meta2['candidate_id']}) 保存，"
+                    f"本轮禁止再次 image_operate。")
+        else:
+            note = (f"\n[系统校验] 复核发现偏差（{'；'.join(stats_lines)}），已自动修正，"
+                    f"新结果编号 #{meta2['candidate_id']}（旧编号已作废）。{warn}"
+                    f"该结果已由系统校正，只能二选一，直接导出并向用户说明差异，"
+                    f"或提出一次带理由的修正；禁止无说明反复重画。")
+        return note, meta2, {"refined": True, "terminal": st["terminal"]}
+    
     def _run_image_operate(self, args, message_processor):
         file_no = args["file_no"]
         ops = args["ops"]
         if message_processor is None:
             return {"ok": False, "error_type": "env_error", "error": "message_processor不可用"}
-        entry = message_processor.cache_pool.get(str(file_no)) \
-            if hasattr(message_processor, "cache_pool") else None
+        pool = getattr(message_processor, "cache_pool", None)
+        active = message_processor.active_image_paths
+        entry = pool.get(str(file_no)) if pool is not None else None
         img_path = entry.get("data") if entry else None
-        if not img_path or img_path not in message_processor.active_image_paths:
-            return {"ok": False, "error_type": "image_not_viewed",
-                    "error": f"图片 {file_no} 尚未注入视觉上下文，禁止盲操作。",
-                    "next_action": f"先调用 view_cached_image(file_no={file_no})，下一轮看到图片后再调用 image_operate。"}
+        correction = ""
+        if not img_path or img_path not in active:
+            viewed = []
+            if pool is not None:
+                try:
+                    for k in pool.keys():
+                        e = pool.get(k)
+                        if e and e.get("type") == "image" and e.get("data") in active:
+                            viewed.append((k, e))
+                except Exception:
+                    pass
+            if len(viewed) == 1:
+                real_no, real_entry = viewed[0]
+                correction = (f"（系统纠偏：file_no {file_no}→{real_no}，"
+                              f"当前唯一已注入图片，禁止再猜编号）\n")
+                file_no = int(real_no)
+                args["file_no"] = file_no
+                entry = real_entry
+                img_path = entry.get("data")
+            else:
+                listing = self._image_file_listing(pool, active)
+                if entry is None:
+                    err = f"文件 {file_no} 不存在。当前图片：{listing}"
+                    act = f"改用存在的编号（{listing}）；已注入的直接 image_operate，未注入的先 view。"
+                else:
+                    err = f"图片 {file_no} 尚未注入视觉上下文，禁止盲操作。当前图片：{listing}"
+                    act = f"先调用 view_cached_image(file_no={file_no})，下一轮看到图片后再调用 image_operate。"
+                return {"ok": False, "error_type": "image_not_viewed",
+                        "error": err, "next_action": act}
+        if self._verify_state(message_processor, file_no)["terminal"]:
+            return {"ok": False, "error_type": "terminal_locked",
+                    "error": "本轮该图已完成终局修正，禁止再次 image_operate。",
+                    "next_action": "直接调用 export_result(result_id=最新编号) 保存。"}
         ok, meta, log = message_processor._run_image_ops(file_no=file_no, ops=ops)
         if not ok:
             return {"ok": False, "error_type": "operate_failed", "error": log}
         result_path = meta["result_path"]
         paths = message_processor.active_image_paths
-        for p in [p for p in paths
-                  if os.path.dirname(os.path.abspath(p)) == os.path.abspath(image_ops.WORK_DIR)
-                  and os.path.basename(p).startswith("edit_")]:
+        cands = getattr(message_processor, "_export_candidates", None) or []
+        edit_paths = {c["data"] for c in cands
+                      if isinstance(c, dict) and c.get("kind") == "image"
+                      and isinstance(c.get("data"), str)}
+        src_paths = {c["data"] for c in cands
+                     if isinstance(c, dict) and c.get("kind") == "image"
+                     and c.get("source_no") == file_no
+                     and isinstance(c.get("data"), str)}
+        for p in [p for p in paths if p in src_paths and p != result_path]:
             paths.remove(p)
         if result_path not in paths:
             paths.append(result_path)
             while len(paths) > self.MAX_ACTIVE_IMAGES:
-                paths.pop(0)
+                victim = next((p for p in paths if p in edit_paths), paths[0])
+                paths.remove(victim)
         message_processor._turns_since_image_access = 0
         message_processor._prune_image_workspace()
-        note = (f"\n[自检] 编辑结果图（画布 {meta['width']}x{meta['height']}）已注入下一轮视觉输入。"
-                f"下一轮对照原图核对，用户的编辑指令是否精准达成。"
-                f"若有偏差，修正坐标后重新调用 image_operate；确认无误后调用 "
-                f"export_result(result_id={meta['candidate_id']}) 保存。")
+        verify_note, meta, vflags = self._verify_ops_sequence(
+            file_no, ops, img_path, meta, message_processor)        
+        if vflags.get("terminal"):
+            note = ""
+        else:
+            note = (f"\n[自检] 编辑结果图（画布 {meta['width']}x{meta['height']}）已注入下一轮视觉输入。"
+                    f"下一轮对照原图核对，编辑指令是否完成。"
+                    f"若有偏差，修正坐标后重新调用 image_operate；确认无误后调用 "
+                    f"export_result(result_id={meta['candidate_id']}) 保存。")
+        log_label = ("初次执行日志（已被校验重画取代）"
+                     if vflags.get("refined") else "执行日志")
         return {"ok": True,
-                "data": f"图片 {file_no} 处理完成，结果编号 #{meta['candidate_id']}。\n执行日志：{log}{note}"}
-
+                "candidate_id": meta["candidate_id"],
+                "data": f"{correction}图片 {file_no} 处理完成，结果编号 #{meta['candidate_id']}。\n"
+                        f"{log_label}：{log}{verify_note}{note}{self._visual_manifest(message_processor)}"}    
     @staticmethod
     def _dump_trace(tool_trace):
         if os.environ.get("XLLAMA_TOOL_TRACE_PRINT", "0").strip().lower() not in ("1", "true", "on"):
@@ -710,6 +1326,7 @@ class ToolLoopDriver:
             max_loops=5, generation_id=None, message_processor=None,
             stats=None, image_paths=None, image_anchor_index=None,
             save_requested=False):
+
         _trace = []
         try:
             return self._run_loop(
@@ -717,16 +1334,16 @@ class ToolLoopDriver:
                 df=df, dfs=dfs, cache_pool=cache_pool,
                 max_loops=max_loops, generation_id=generation_id,
                 message_processor=message_processor, stats=stats,
-                image_paths=image_paths, image_anchor_index=image_anchor_index,
+                image_anchor_index=image_anchor_index,
                 save_requested=save_requested, _trace=_trace,
-            )
+            )        
         finally:
             self._dump_trace(_trace)
             
     def _run_loop(self, messages, tools, df=None, dfs=None, cache_pool=None,
                   max_loops=5, generation_id=None, message_processor=None,
-                  stats=None, image_paths=None, image_anchor_index=None,
-                  save_requested=False, _trace=None):
+                  stats=None, image_anchor_index=None,
+                  save_requested=False, _trace=None):        
         engine = self.pet.llm_engine
         current_messages = list(messages)
         if image_anchor_index is None:
@@ -736,6 +1353,7 @@ class ToolLoopDriver:
         tool_trace = _trace if _trace is not None else []
         image_pending_export = False
         self._export_gate_fired = False
+        self._exported_this_run = {}
         searched_queries = set()
         
         if message_processor is not None and hasattr(message_processor, "active_image_paths"):
@@ -780,8 +1398,8 @@ class ToolLoopDriver:
             if _aborted():
                 return "（已停止）", last_raw_result, last_output, used_fc, tool_trace
 
-            is_last_loop = (loop_idx >= max_loops - 1) and loop_idx > 0
-            if is_last_loop and loop_idx > 0:
+            is_last_loop = loop_idx >= max_loops - 1
+            if is_last_loop:
                 current_messages.append({
                     "role": "user",
                     "content": (
@@ -796,7 +1414,8 @@ class ToolLoopDriver:
                     "role": "user",
                     "content": (
                         "[系统提示] 编辑图尚未导出，本轮起只剩 3 次工具预算。"
-                        "请在接下来 2 轮内完成 export_result；自检修正最多一次且修正后立刻导出。"
+                        "请先对照原图自检最新编辑结果：无误则 export_result；"
+                        "有偏差则修正坐标重新 image_operate 一次，下一轮自检后立即导出。"
                     ),
                 })
             if image_pending_export and loop_idx == max_loops - 2:
@@ -804,7 +1423,8 @@ class ToolLoopDriver:
                     "role": "user",
                     "content": (
                         "[系统提示] 编辑图尚未导出且只剩本轮一次工具预算。"
-                        "本轮须调用 export_result 落盘；优先保证正确；如仍有明显偏差可修正一次，修正后立即导出。"
+                        "若最新编辑结果已自检无误，本轮调用 export_result(result_id=最新编号) 落盘；"
+                        "若尚未自检或仍有明显偏差，如实向用户说明偏差，不要导出未确认的旧结果。"
                     ),
                 })
             
@@ -911,6 +1531,7 @@ class ToolLoopDriver:
                 current_messages.append(assistant_msg)
 
                 _t_tool = time.perf_counter()
+                batch_edit_ids = set()
                 for tc in tool_calls:
                     if _aborted():
                         return "（已停止）", last_raw_result, last_output, used_fc, tool_trace
@@ -1005,10 +1626,12 @@ class ToolLoopDriver:
                                 active_image_paths=active_image_paths
                             )
                             structured_result.update(view_res)
-
                             if structured_result.get("ok") and message_processor is not None:
                                 message_processor._turns_since_image_access = 0
-
+                                structured_result["data"] = (
+                                    str(structured_result.get("data", ""))
+                                    + self._visual_manifest(message_processor)
+                                )
                             if not structured_result.get("ok"):
                                 structured_result.setdefault(
                                     "next_action",
@@ -1016,7 +1639,26 @@ class ToolLoopDriver:
                                 )
                                 
                         elif func_name == "export_result":
-                            exp_res = self._run_export(args, message_processor)
+                            rid = args.get("result_id")
+                            if rid is None and batch_edit_ids and message_processor is not None:
+                                if (args.get("format") or "auto") not in ("excel", "csv"):
+                                    cands = getattr(message_processor, "_export_candidates", None) or []
+                                    ct = getattr(message_processor, "_turn_index", None)
+                                    fresh = [c for c in cands if isinstance(c, dict)
+                                             and c.get("turn") == ct
+                                             and not c.get("stale")
+                                             and not c.get("chat_record")]
+                                    if fresh and fresh[-1].get("id") in batch_edit_ids:
+                                        rid = fresh[-1].get("id")
+                            if rid in batch_edit_ids:
+                                exp_res = {
+                                    "ok": False, "error_type": "self_check_required",
+                                    "error": "该编辑结果刚生成，尚未进入视觉输入供自检。",
+                                   "next_action": "下一轮对照原图自检；确认无误后再 export_result，"
+                                                   "有偏差先修正坐标重新 image_operate。",
+                                }
+                            else:
+                                exp_res = self._run_export(args, message_processor)
                             structured_result.update(exp_res)
                             if structured_result.get("ok"):
                                 image_pending_export = False
@@ -1030,7 +1672,9 @@ class ToolLoopDriver:
                             io_res = self._run_image_operate(args, message_processor)
                             structured_result.update(io_res)
                             if structured_result.get("ok"):
-                                image_pending_export = True                            
+                                image_pending_export = True
+                                if io_res.get("candidate_id") is not None:
+                                    batch_edit_ids.add(io_res["candidate_id"])                                
                             if not structured_result.get("ok"):
                                 structured_result.setdefault(
                                     "next_action",
@@ -1051,21 +1695,35 @@ class ToolLoopDriver:
                                     "或换一个明显不同且更短的关键词。"
                                 )
                             else:
-                                searched_queries.add(q)
                                 sr = self._run_web_search(args, _aborted)
                                 structured_result.update(sr)
+                                if structured_result.get("ok"):
+                                    searched_queries.add(q)
                                 if not structured_result.get("ok"):
                                     structured_result.setdefault(
                                         "next_action",
                                         "可更换关键词重试一次，仍失败则如实告知用户。"
                                     )
 
+                        elif func_name == "get_current_time":
+                            import datetime as _dt
+                            _now = _dt.datetime.now().astimezone()
+                            _wd = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][
+                                _now.weekday()]
+                            _off = _now.utcoffset() or _dt.timedelta(0)
+                            _off_min = int(abs(_off.total_seconds()) // 60)
+                            _sign = "+" if _off.total_seconds() >= 0 else "-"
+                            _off_str = f"UTC{_sign}{_off_min // 60:02d}:{_off_min % 60:02d}"
+                            structured_result["ok"] = True
+                            structured_result["data"] = (
+                                f"当前系统时间：{_now.strftime('%Y-%m-%d %H:%M:%S')} {_wd}；"
+                                f"时区 {_now.tzname() or '本地'}（{_off_str}）。"
+                            )
                         elif func_name == "read_web_article":
                             res = self._run_read_web_article(args)
                             structured_result.update(res)
                             if not structured_result.get("ok"):
                                 structured_result["next_action"] = "请依据已有搜索摘要作答，不要重复读取正文。"
-
                         else:
                             structured_result["error_type"] = "unknown_tool"
                             structured_result["error"] = f"未知工具：{func_name}"
@@ -1100,15 +1758,11 @@ class ToolLoopDriver:
                         stats.add_tool_time(time.perf_counter() - _t_tool)
                     except Exception:
                         pass
-                    
-                    continue
 
                 if not is_last_loop and not self._export_gate_fired:
                     exported_ok = any(t.get("name") == "export_result" and t.get("ok")
                                       for t in tool_trace)
-                    fake_file = bool(re.search(
-                        r"[\w\u4e00-\u9fff]+_\d{8}_\d{6}\.(?:png|xlsx|csv|txt|json)",
-                        content or ""))
+                    fake_file = bool(self._SAVE_CLAIM_RE.search(content or ""))
                     if (save_requested or fake_file) and not exported_ok:
                         self._export_gate_fired = True
                         current_messages.append({"role": "assistant", "content": content or ""})
@@ -1119,11 +1773,92 @@ class ToolLoopDriver:
                         )})
                         tool_trace.append({"name": "_export_gate", "args": {}, "ok": False,
                                            "result_head": "声称完成但无成功导出，已注入纠正"})
-                        continue
+                continue
+
+            content = self._save_claim_guard(
+                content=content,
+                current_messages=current_messages,
+                engine=engine,
+                message_processor=message_processor,
+                tool_trace=tool_trace,
+                save_requested=save_requested,
+                image_pending_export=image_pending_export,
+                active_image_paths=active_image_paths,
+                image_anchor_index=image_anchor_index,
+                aborted=_aborted,
+            )
             return content, last_raw_result, last_output, used_fc, tool_trace
-            
         print(f"[ToolLoop] 轮数耗尽仍未产出最终回复（max_loops={max_loops}）")
-        return "（处理轮数达到上限）", last_raw_result, last_output, used_fc, tool_trace
+        return ("（处理轮数达到上限）", last_raw_result, last_output,
+            used_fc, tool_trace)
+
+    @staticmethod
+    def _image_file_listing(cache_pool, active_image_paths=None):
+        active = set(active_image_paths or [])
+        items = []
+        try:
+            for k in cache_pool.keys():
+                entry = cache_pool.get(k)
+                if entry and entry.get("type") == "image":
+                    state = "已注入" if entry.get("data") in active else "未注入"
+                    items.append(f"文件{k}({state})")
+        except Exception:
+            pass
+        return "、".join(items) if items else "（缓存池中没有图片）"
+    
+    _SAVE_CLAIM_RE = re.compile(
+        r"[\w一-鿿]+_\d{8}_\d{6}\.(?:png|xlsx|csv|txt|json)")
+
+    def _save_claim_guard(self, content, current_messages, engine, message_processor,
+                          tool_trace, save_requested, image_pending_export,
+                          active_image_paths, image_anchor_index, aborted):
+        if not content or not self._SAVE_CLAIM_RE.search(content):
+            return content
+        exported_ok = any(t.get("name") == "export_result" and t.get("ok")
+                          for t in tool_trace)
+        if exported_ok:
+            return content
+        if not (save_requested or image_pending_export):
+            return content        
+        if (save_requested or image_pending_export) and message_processor is not None:
+            res = self._run_export({"format": "auto"}, message_processor)
+            if res.get("ok"):
+                m = re.search(r"已成功保存到桌面：(\S+)", res.get("data", ""))
+                real = m.group(1) if m else None
+                if real:
+                    content = self._SAVE_CLAIM_RE.sub(lambda _m: real, content)
+                tool_trace.append({"name": "_save_guard", "args": {}, "ok": True,
+                                   "result_head": "声称保存但无导出，已自动补导出并纠正文件名"})
+                print(f"[SaveGuard] 声称保存但无导出，已自动补导出: {real}")
+                return content
+        if aborted is not None and aborted():
+            return content
+        try:
+            resp = engine.generate(
+                current_messages + [
+                    {"role": "assistant", "content": content},
+                    {"role": "user", "content": (
+                        "[系统校验] 你在回复中声称文件已保存，但本轮没有成功的 export_result 调用，"
+                        "文件实际未保存。\n"
+                        "请重新组织回复：如实说明本轮未执行保存及原因，并询问用户是否需要现在保存；"
+                        "禁止编造文件名或保存声明。")},
+                ],
+                image_paths=active_image_paths,
+                tools=None,
+                return_raw_dict=True,
+                image_anchor_index=image_anchor_index,
+            ) or {}
+            fixed = (resp.get("content") or "").strip()
+            if fixed:
+                tool_trace.append({"name": "_save_guard", "args": {}, "ok": False,
+                                   "result_head": "声称保存但无导出且无法补，已重生成纠正回复"})
+                print("[SaveGuard] 声称保存但无导出且无法补，已注入纠正并重生成回复")
+                return fixed
+        except Exception as e:
+            print(f"[SaveGuard] 纠正重生成失败，保留原回复: {e}")
+        content = self._SAVE_CLAIM_RE.sub("（本轮未实际保存文件）", content)
+        content = re.sub(r"已成功保存到桌面[：:]\s*", "", content)
+        return content
     
     def _request_view_cached_image(self, engine, cache_pool, file_no, active_image_paths):
         if cache_pool is None:
@@ -1144,12 +1879,13 @@ class ToolLoopDriver:
         entry = cache_pool.get(key)
 
         if entry is None:
+            listing = self._image_file_listing(cache_pool, active_image_paths)
             return {
                 "ok": False,
                 "error_type": "file_not_found",
-                "error": f"文件{file_no}不在缓存池中。"
+                "error": f"文件{file_no}不在缓存池中。当前图片：{listing}",
+                "next_action": f"只能使用存在的编号（{listing}）。"
             }
-
         if entry.get("type") != "image":
             return {
                 "ok": False,
@@ -1196,7 +1932,7 @@ class ToolLoopDriver:
             frac = float(os.environ.get("XLLAMA_IMAGE_BUDGET_FRAC", "0.5"))
             frac = min(0.9, max(0.1, frac))
             max_by_tokens = int((prompt_budget * frac) // img_cost)
-            effective_cap = max(1, min(self.MAX_ACTIVE_IMAGES, max_by_tokens))
+            effective_cap = max(2, min(self.MAX_ACTIVE_IMAGES, max_by_tokens))
         except Exception:
             pass
         if len(active_image_paths) >= effective_cap:
@@ -1207,7 +1943,8 @@ class ToolLoopDriver:
                     f"当前同时查看的图片数量已达上限（{effective_cap}张）。"
                 ),
                 "next_action": (
-                    "请先基于已查看的图片回答，或减少同时查看的图片数量。"
+                    "直接基于已注入的图片继续回答或调用 image_operate；"
+                    "编辑结果会自动注入下一轮，无需 view。禁止改用不存在的文件编号重试。"
                 )
             }
         
@@ -1230,10 +1967,15 @@ class ToolLoopDriver:
         try:
             from PIL import Image
             with Image.open(img_path) as im:
-                return f"画布尺寸: {im.size[0]}x{im.size[1]} 像素（坐标原点为左上角）。"
+                w, h = im.size
+                shape = "竖图" if h > w * 1.05 else ("横图" if w > h * 1.05 else "方图")
+                return (f"画布 {w}x{h} 像素（{shape}）。"
+                        f"像素值仅供字号/线宽参考；box/xy 坐标按你所见图像比例"
+                        f"给出 0-1000 归一化的精确整数刻度（如 129、532），"
+                        f"禁止取整到 5 或 10 的倍数，左上原点，x 向右 y 向下。")
         except Exception:
             return ""
-    
+        
     def _run_export(self, args, message_processor):
         try:
             import file_exporter
@@ -1251,8 +1993,16 @@ class ToolLoopDriver:
         def _listing():
             if not candidates:
                 return "（空）"
-            return "；".join(f"#{c['id']} [{c.get('kind')}] {c.get('summary', '')}" for c in candidates)
-
+            parts = []
+            for c in candidates:
+                tag = f"#{c['id']} [{c.get('kind')}] {c.get('summary', '')}"
+                if c.get("chat_record"):
+                    tag += "（对话记录，须显式 result_id）"
+                if c.get("stale"):
+                    tag += "（已过期）"
+                parts.append(tag)
+            return "；".join(parts)
+    
         def _compatible(c):
             return bool(c.get("is_table")) if need_table else True
 
@@ -1266,17 +2016,36 @@ class ToolLoopDriver:
                 return {"ok": False, "error_type": "not_table_payload",
                         "error": f"#{rid} 不是表格结果（kind={payload.get('kind')}），无法以 {fmt} 导出。",
                         "next_action": "改用 format='txt'/'json'，或先执行 execute_python_code 得到 DataFrame/Series 赋值给 result。"}
+            if (payload.get("kind") == "image" and payload.get("source_no") is not None
+                    and not force_new and payload.get("turn") == cur_turn):
+                newer = [c for c in candidates
+                         if c.get("kind") == "image"
+                         and c.get("source_no") == payload.get("source_no")
+                         and c.get("turn") == payload.get("turn")
+                         and int(c.get("id", 0)) > int(payload.get("id", 0))
+                         and not c.get("stale")]
+                if newer:
+                    newest = max(newer, key=lambda c: int(c.get("id", 0)))
+                    return {"ok": False, "error_type": "superseded_result",
+                            "error": f"#{rid} 已被同轮更新的编辑结果 #{newest['id']} 取代。",
+                            "next_action": f"改为 export_result(result_id={newest['id']})；"
+                                           f"仅当用户明确要旧版本时才用 force_new 导出被取代结果。"}
         else:
             compat = [c for c in candidates if _compatible(c)]
-            current = [c for c in compat if cur_turn is not None and c.get("turn") == cur_turn]
+            default_compat = [c for c in compat
+                              if not c.get("stale") and not c.get("chat_record")]
+            current = [c for c in default_compat
+                       if cur_turn is not None and c.get("turn") == cur_turn]
             if current:
                 payload = current[-1]
-            elif len(compat) == 1:
-                payload = compat[0]
-            elif compat:
+            elif default_compat:
                 return {"ok": False, "error_type": "ambiguous_result",
-                        "error": f"本轮没有新的可导出结果，存在多个历史候选：{_listing()}",
-                        "next_action": "请根据用户意图选择正确的 result_id 重新调用 export_result，不要猜测。"}
+                        "error": f"本轮没有新的可导出结果；现有历史候选：{_listing()}",
+                        "next_action": "跨轮保存必须显式传 result_id；请根据用户意图选择正确编号重新调用。"}
+            elif compat:
+                return {"ok": False, "error_type": "no_fresh_payload",
+                        "error": f"本轮没有新结果；仅存在已过期或对话记录候选：{_listing()}",
+                        "next_action": "若用户明确要保存旧结果或对话记录，请显式传对应 result_id；否则先进行分析/处理再导出。"}
             elif need_table:
                 return {"ok": False, "error_type": "no_table_payload",
                         "error": f"当前没有可导出的表格结果（请求格式 {fmt}）。现有候选：{_listing()}",
@@ -1303,7 +2072,7 @@ class ToolLoopDriver:
             try:
                 if self.pet is not None:
                     kind = res.get("bubble_kind", "doc")
-                    self.pet.queue_bubble("表格保存好啦" if kind == "table" else "文档保存好啦")
+                    self.pet.queue_bubble("表格保存好啦" if kind == "table" else "文件保存好啦")
             except Exception:
                 pass
             lines = [f"已成功保存到桌面：{os.path.basename(res.get('path', ''))}"]
@@ -1313,6 +2082,8 @@ class ToolLoopDriver:
             pt = payload.get("turn")
             if cur_turn is not None and pt is not None and pt < cur_turn:
                 lines.append(f"注意：该结果产生于第 {pt} 轮（历史结果），请向用户说明。")
+            if payload.get("stale"):
+                lines.append("注意：该候选曾被标记过期，本次按显式 result_id 导出。")
             if res.get("note"):
                 lines.append(f"说明：{res['note']}")
             lines.append("本轮保存已完成，无需重复调用 export_result。")
@@ -1347,7 +2118,6 @@ class ToolLoopDriver:
             }
         try:
             res = run_web_search(args["query"], args.get("max_results"), aborted=aborted)
-            titles = [r.get("title", "") for r in res.get("results", [])]
         except Exception as e:
             return {
                 "ok": False,

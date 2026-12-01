@@ -40,15 +40,14 @@ from protocol_guard import (
     FAKED_TOOL_BLOCK_RE,
     STRAY_TOOL_ID_RE,
     FAKED_TRACE_LINE_RE,
-    SYS_TIME_BLOCK_RE,
     drop_faked_tool_blocks as _pg_drop_faked,
 )
 
 ASSISTANT_NAME = get_character_name()
 ASSISTANT_PREFIX = ASSISTANT_NAME + ": "
 
-_PROTOCOL_NAMES = {"image_tool_result","tool_result","tool_result_id",
-                   "source_type","note","system","sys_time","think"}
+_PROTOCOL_NAMES = {"image_tool_result", "tool_result", "tool_result_id",
+                   "source_type", "note", "system", "think"}
 
 def _mood_alias_set():
     raw = os.environ.get("XLLAMA_MOOD_TAGS", "mood,emotion,bubble,气泡,情绪,吐槽,心情")
@@ -836,11 +835,10 @@ class MessageProcessor:
         alias = _mood_alias_set()
 
         def _clean(seg):
-            seg, n1 = SYS_TIME_BLOCK_RE.subn("", seg)
             seg, n2 = FAKED_TOOL_BLOCK_RE.subn("", seg)
             seg, n3 = STRAY_TOOL_ID_RE.subn("", seg)
             seg, n4 = FAKED_TRACE_LINE_RE.subn("", seg)
-            if n1 + n2 + n3 + n4:
+            if n2 + n3 + n4:
                 found.append("[protocol]")
             def _unwrap(m):
                 found.append(m.group(0)[:40])
@@ -867,7 +865,7 @@ class MessageProcessor:
 
         if not result and original.strip():
             result = original
-            for rx in (SYS_TIME_BLOCK_RE, FAKED_TOOL_BLOCK_RE, STRAY_TOOL_ID_RE, FAKED_TRACE_LINE_RE):
+            for rx in (FAKED_TOOL_BLOCK_RE, STRAY_TOOL_ID_RE, FAKED_TRACE_LINE_RE):
                 result = rx.sub("", result)
             result = result.strip() or original.strip()
 
@@ -1167,11 +1165,7 @@ class MessageProcessor:
                 self.cache_pool.put(key, "markdown", att.get("content") or "",
                                     meta, file_no=file_no, ttl_turns=ttl)
             elif normalized_type == "image":
-                img_path = att.get("path")
-                try:
-                    img_path = image_ops.ensure_normalized(img_path)
-                except Exception:
-                    pass
+                img_path = image_ops.ensure_normalized(att.get("path"))
                 self.cache_pool.put(key, "image", img_path, meta, file_no=file_no, ttl_turns=ttl)                
 
         print(f"[CachePool] 上传入库完成，当前缓存 {self.cache_pool.size} 个文件")
@@ -1196,19 +1190,36 @@ class MessageProcessor:
             print(f"[Export] 候选已标记过期: {reason}")
 
     def remove_files(self, file_nos):
+        removed_src = set()
         for fn in file_nos or []:
             entry = self.cache_pool.get(str(fn))
             if entry and entry.get("type") == "image":
                 p = entry.get("data")
                 if isinstance(p, str) and p in self.active_image_paths:
                     self.active_image_paths.remove(p)
+                try:
+                    removed_src.add(int(fn))
+                except Exception:
+                    pass
             self.cache_pool.remove_by_file_no(fn)
+        if removed_src:
+            kept = [c for c in self._export_candidates
+                    if not (isinstance(c, dict) and c.get("kind") == "image"
+                            and c.get("source_no") in removed_src)]
+            if self.last_exportable is not None and self.last_exportable not in kept:
+                self.last_exportable = None
+            self._export_candidates = kept
         self._prune_image_workspace()
-
+        
     def _age_export_candidates(self, ttl=8):
         cur = self._turn_index
         kept = [c for c in self._export_candidates
                 if isinstance(c, dict) and cur - int(c.get("turn", cur)) <= ttl]
+        for c in self._export_candidates:
+            if isinstance(c, dict) and c.get("kind") == "image" and c not in kept:
+                p = c.get("data")
+                if isinstance(p, str) and p in self.active_image_paths:
+                    self.active_image_paths.remove(p)
         self._export_candidates = kept
         if self.last_exportable is not None and self.last_exportable not in kept:
            self.last_exportable = None
@@ -1308,7 +1319,11 @@ class MessageProcessor:
             }
             self._export_candidates.append(entry)
             while len(self._export_candidates) > 5:
-                self._export_candidates.pop(0)
+                dropped = self._export_candidates.pop(0)
+                if isinstance(dropped, dict) and dropped.get("kind") == "image":
+                    p = dropped.get("data")
+                    if isinstance(p, str) and p in self.active_image_paths:
+                        self.active_image_paths.remove(p)
         entry["filename_base"] = base
         entry["source_label"] = base
         if summary_override:
@@ -1357,6 +1372,7 @@ class MessageProcessor:
 
         self._turns_since_image_access += 1
         self._turn_index += 1
+        self._last_user_msg = user_msg or ""
         if self._turns_since_image_access > 6 and self.active_image_paths:
             print(f"[MessageProcessor] 清理过期活动图片：{len(self.active_image_paths)} 张")
             self.active_image_paths.clear()
@@ -1371,6 +1387,7 @@ class MessageProcessor:
         from prompt import (
             get_tool_agent_system_prompt,
             get_legacy_code_agent_system_prompt,
+            get_system_date_line,
         )
         # ===== 联网搜索开关与白名单来源 =====
         web_search_enabled = False
@@ -1396,6 +1413,7 @@ class MessageProcessor:
             system_prompt = get_legacy_code_agent_system_prompt(
                 thinking_mode=thinking_mode
             )
+        system_prompt = system_prompt + "\n" + get_system_date_line()            
 
         # ===== index_hint =====
         index_hint = ""
@@ -1492,7 +1510,8 @@ class MessageProcessor:
                             try:
                                 from PIL import Image as _PILSize
                                 with _PILSize.open(img_path) as _im:
-                                    size_note = f" 画布 {_im.size[0]}x{_im.size[1]} 像素。"
+                                    size_note = (f" 画布 {_im.size[0]}x{_im.size[1]} 像素"
+                                                 f"（仅供字号参考；坐标一律 0-1000 归一化）。")
                             except Exception:
                                 size_note = ""
                             is_active = (
@@ -1627,6 +1646,7 @@ class MessageProcessor:
                 get_web_search_tool_schema,
                 get_read_web_article_tool_schema,
                 get_image_operate_tool_schema,
+                get_current_time_tool_schema,
             )
 
             tools = [
@@ -1636,6 +1656,7 @@ class MessageProcessor:
                 get_export_result_tool_schema(),
                 get_view_image_tool_schema(),
                 get_image_operate_tool_schema(),
+                get_current_time_tool_schema(),
             ]
 
             if web_search_enabled:
@@ -1651,13 +1672,16 @@ class MessageProcessor:
                 r"保存|导出|存到|存成|存为|存一份|另存|落盘|存桌?面", user_msg or ""))
 
             driver = ToolLoopDriver(self.pet)
-            final_reply, raw_result, output, used_fc, tool_trace = driver.run(
+            _res = driver.run(
                 messages, tools, cache_pool=self.cache_pool,
                 max_loops=tool_max_loops, generation_id=generation_id,
                 message_processor=self, stats=stats, image_paths=[],
                 image_anchor_index=image_anchor_index,
                 save_requested=save_requested,
-            )            
+            )
+            if not isinstance(_res, tuple) or len(_res) != 5:
+                _res = ("（处理轮数达到上限）", None, "", False, [])
+            final_reply, raw_result, output, used_fc, tool_trace = _res
         else:
             from legacy_tools import LegacyCodeBlockDriver
 
@@ -1678,14 +1702,17 @@ class MessageProcessor:
                 r"\d{1,2}\s*月\s*\d{1,2}\s*日",
             ]
 
+            _date_line = get_system_date_line()
+
             def _has_unverified_fact(text):
                 for p in fact_patterns:
                     for m in re.finditer(p, text):
                         token = m.group(0)
-                        if token not in user_msg and token not in index_hint:
+                        if (token not in user_msg and token not in index_hint
+                                and token not in _date_line):
                             return True
                 return False
-
+        
             has_specific_date = _has_unverified_fact(final_reply)
             has_quote_source = ("来源：" in final_reply or "来源:" in final_reply
                                 or "http://" in final_reply or "https://" in final_reply)
@@ -1704,16 +1731,20 @@ class MessageProcessor:
                 from tools import ToolLoopDriver
                 
                 driver = ToolLoopDriver(self.pet)
-                retry_reply, raw_result, output, retry_used_fc, retry_trace = driver.run(
+                _res = driver.run(
                     reflect_messages, tools,
                     cache_pool=self.cache_pool,
                     max_loops=6,
                     generation_id=generation_id,
                     message_processor=self,
                     stats=stats,
-                    image_paths=[],
+                   image_paths=[],
                     image_anchor_index=image_anchor_index,
+                    save_requested=save_requested,
                 )
+                if not isinstance(_res, tuple) or len(_res) != 5:
+                    _res = ("（处理轮数达到上限）", None, "", False, [])
+                retry_reply, raw_result, output, retry_used_fc, retry_trace = _res
                 if retry_reply and retry_used_fc:
                     final_reply = retry_reply
                     used_fc = True
@@ -1770,8 +1801,9 @@ class MessageProcessor:
             self._register_exportable(kind, data, base)
                         
         elif not self.last_exportable and final_reply:
-            self._register_exportable("text", final_reply, "对话记录")
-
+            _chat_cand = self._register_exportable("text", final_reply, "对话记录")
+            _chat_cand["chat_record"] = True
+            
         if stats is not None:
             stats.finish()
         if stream_callback and final_reply:
@@ -1796,8 +1828,6 @@ class MessageProcessor:
             return text
 
         text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL | re.IGNORECASE)
-        text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL | re.IGNORECASE)
-        text = re.sub(r'<think>.*$', '', text, flags=re.DOTALL | re.IGNORECASE)
         text = re.sub(r'<think>.*$', '', text, flags=re.DOTALL | re.IGNORECASE)
 
         return text.strip()
@@ -1842,15 +1872,7 @@ class MessageProcessor:
     # ---------- 辅助：构建带历史的 messages ----------
     def _build_messages_with_history(self, user_msg, system_override=None, image_count=0, has_tools=False):
         system = system_override or getattr(self.pet, "system_prompt", "")
-        current_time = time.localtime()
-        weekdays = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
-        time_context = (
-            '<sys_time purpose="environment-metadata">\n'
-            "（环境元数据\n"
-            f"{time.strftime('%Y-%m-%d %H:%M', current_time)} {weekdays[current_time.tm_wday]}\n"
-            "</sys_time>"
-        )
-        user_content = f"{user_msg}\n{time_context}"
+        user_content = user_msg
         n_ctx = get_n_ctx()
         max_prompt_tokens = get_max_prompt_tokens(n_ctx)
         max_prompt_tokens = max(
@@ -1903,7 +1925,9 @@ class MessageProcessor:
             kind="image", data=result_path, base="编辑后的图片",
             summary_override=f"编辑后图片 {res['width']}x{res['height']}（源文件{file_no}）",
         )
+        cand["source_no"] = int(file_no)
         log = (f"原画布 {res['origin_size'][0]}x{res['origin_size'][1]} → "
                f"结果画布 {res['width']}x{res['height']}；{res['log']}")
         return True, {"result_path": result_path, "candidate_id": cand["id"],
-                      "width": res["width"], "height": res["height"]}, log
+                      "width": res["width"], "height": res["height"],
+                      "origin_size": res["origin_size"]}, log
