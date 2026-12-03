@@ -581,6 +581,9 @@ class InputHandler:
 
         editor = getattr(self, "character_editor", None)
         if editor is not None and editor.visible:
+            if editor.handle_mouse_move(rx, ry):
+                self._request_update()
+                self._mark_dirty()
             return
 
         api_editor = getattr(self, "search_api_editor", None)

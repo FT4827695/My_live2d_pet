@@ -235,7 +235,6 @@ class InputBox:
         return max(0, min(abs_idx, len(self.text)))
 
     def get_line_abs_start(self, line: int) -> int:
-        """返回指定视觉行在 self.text 中的起始绝对索引（正确处理换行符）"""
         if (getattr(self, "line_starts", None)
                 and len(self.line_starts) == len(self.lines)
                 and 0 <= line < len(self.line_starts)):

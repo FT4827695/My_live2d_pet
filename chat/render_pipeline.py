@@ -14,17 +14,6 @@ class RenderPipeline:
 
     def __init__(self, gl_renderer, ui_renderer, width, height, cursor_width,
                  build_context, input_box, get_input_focus, get_hwnd):
-        """
-        参数:
-            gl_renderer:      ChatGLRenderer 实例
-            ui_renderer:      ChatUIRenderer 实例
-            width, height:    窗口尺寸（像素）
-            cursor_width:     光标宽度（像素）
-            build_context:    callable() -> RenderContext
-            input_box:        InputBox 实例（用于光标可见性判断）
-            get_input_focus:  callable() -> bool（输入框是否有焦点）
-            get_hwnd:         callable() -> hwnd（用于 IME 位置）
-        """
         self._gl_renderer = gl_renderer
         self._ui_renderer = ui_renderer
         self._width = width
