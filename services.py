@@ -176,8 +176,8 @@ class TextUtils:
             text
         )
 
-        return text.replace('​', '').replace('□', '').replace('\r', '')
-
+        return text.replace('□', '').replace('\r', '')
+    
     @staticmethod
     def extract_code_block(text: str):
         if not text:
@@ -488,7 +488,6 @@ class CodeExecutor:
     @staticmethod
     def execute_code_with_raw(code_str, df=None, dfs=None):
         # ===== 1. 数据预处理 =====
-        import pandas as pd
         if df is not None:
             if isinstance(df, pd.DataFrame):
                 df = df.copy(deep=True)
@@ -1379,9 +1378,6 @@ class MessageProcessor:
             self._turns_since_image_access = 0
             self._prune_image_workspace()
             
-        # ===== 提取请求中的图片路径 =====
-        image_paths = []
-
         supports_fc = self.pet.llm_engine.supports_function_calling()
         thinking_mode = self._is_thinking_mode()
         from prompt import (
@@ -1728,7 +1724,6 @@ class MessageProcessor:
                         "搜索后，若结果与你的记忆冲突，以搜索结果为准。"
                     )},
                 ]
-                from tools import ToolLoopDriver
                 
                 driver = ToolLoopDriver(self.pet)
                 _res = driver.run(

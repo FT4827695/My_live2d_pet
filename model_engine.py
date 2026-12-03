@@ -67,10 +67,8 @@ class _RealXllamaEngine:
         self.mmproj_path = None
         self.mtp_draft_path = None
         self.server = None
-        self._is_ready = False
         self._planner = BudgetPlanner()
         self._placement_mode = "cpu"
-        self._last_memory_estimate = None        
         self._budget_plan = None
         self._auto_detect_models()
 
@@ -142,7 +140,7 @@ class _RealXllamaEngine:
                         print(f"[显存] {str(_n):<8} 本次占用 "
                               f"{used_mb:7.0f}MB"
                               f"（剩余 {_now / 1024 ** 2:7.0f}MB）")                        
-            except Exception as e:
+            except Exception:
                 print(f"GPU ({params.n_gpu_layers} 层 offload)")
 
             # ===== 生成长度上限 =====
@@ -433,6 +431,11 @@ class _RealXllamaEngine:
         if hasattr(params, "cache_prompt"):
             params.cache_prompt = True
 
+        if hasattr(params, "n_cache_reuse"):
+            params.n_cache_reuse = env_int("XLLAMA_CACHE_REUSE", 0)
+            if params.n_cache_reuse > 0:
+                print(f"[优化] cache_reuse={params.n_cache_reuse}（chunk 级 KV 复用）")
+        
         spec_mode = os.environ.get("XLLAMA_SPEC_MODE", "off").strip().lower()
         draft_path = (self.mtp_draft_path
                       if spec_mode in _STATE_SPEC_MODES else None)
@@ -483,12 +486,10 @@ class _RealXllamaEngine:
                 print(f"[KV] 设置 KV Cache 失败: {e}，回退默认 f16")
                 params.cache_type_k = 1
                 params.cache_type_v = 1
-                kv_int_k = kv_int_v = 1
         else:
             print(f"[KV] 未知的 KV Cache 类型: {kv_cache_str}，使用默认 f16 (1)")
             params.cache_type_k = 1
             params.cache_type_v = 1
-            kv_int_k = kv_int_v = 1
 
         # ==========================================================
         # Flash Attention 优化设置
@@ -669,7 +670,6 @@ class _RealXllamaEngine:
         moe_budget_mb = 0.0
         if budget_plan:
             print("[MoE] 预算制已接管层分配")
-            main_resident_mb = budget_plan.get("gpu_weight_mb", 0.0)
         else:
             main_is_moe = self._scan_moe(self.model_path)[0]
             draft_is_moe = self._scan_moe(draft_path)[0] if draft_path else False
@@ -820,7 +820,7 @@ class _RealXllamaEngine:
             max_tokens = None
         payload = {
             "messages": msgs,
-            "max_tokens": int(max_tokens) if max_tokens else getattr(self, 'max_gen_tokens', 2048),
+            "max_tokens": max_tokens if max_tokens else getattr(self, 'max_gen_tokens', 2048),
             "stream": True,
         }
         

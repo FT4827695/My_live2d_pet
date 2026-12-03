@@ -29,6 +29,7 @@ except Exception:
 DEFAULT_TITLE = "模型高级设置"
 
 BATCH_SIZE_OPTIONS_FULL = [256, 512, 1024, 2048]
+CACHE_REUSE_OPTIONS_FULL = [0, 32, 64, 128, 256, 512] 
 
 # (key, label, group, kind, spec)
 # group: "load" / "sampling"
@@ -41,6 +42,8 @@ FIELD_DEFS: List[Tuple[str, str, str, str, Dict[str, Any]]] = [
      {"options": BATCH_SIZE_OPTIONS_FULL, "default": 512}),
     ("kv_cache", "KV Cache", "load", "enum",
      {"options": KV_CACHE_OPTIONS_FULL, "default": "q8_0"}),
+    ("cache_reuse", "缓存复用", "load", "enum",
+     {"options": CACHE_REUSE_OPTIONS_FULL, "default": 128}),  
     ("vram_extra_mb", "显存微调", "load", "int",
      {"min": -2048, "max": 4096, "default": 0, "suffix": " MB"}),
     ("mtp", "MTP", "load", "enum",

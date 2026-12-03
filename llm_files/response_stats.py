@@ -22,18 +22,27 @@ DEFAULT_MAX_GEN_TOKENS = 8192
 def get_n_ctx() -> int:
     return max(512, _env_int("XLLAMA_CTX", 8192))
 
-
 def get_max_gen_tokens(n_ctx=None) -> int:
     n_ctx = get_n_ctx() if n_ctx is None else max(512, int(n_ctx))
-    cap = _env_int("XLLAMA_MAX_GEN_TOKENS", DEFAULT_MAX_GEN_TOKENS)
-    ratio = _env_float("XLLAMA_GEN_RATIO", 0.4)
-    return max(256, min(cap, int(n_ctx * ratio)))
+    ratio = min(0.9, max(0.05, _env_float("XLLAMA_GEN_RATIO", 0.4)))
+    cap = _env_int("XLLAMA_MAX_GEN_TOKENS", 0)
+    val = int(n_ctx * ratio)
+    if cap > 0:
+        val = min(val, cap)
+    return max(256, val)
 
+def get_gen_reserve_tokens(n_ctx=None) -> int:
+    n_ctx = get_n_ctx() if n_ctx is None else max(512, int(n_ctx))
+    hard = get_max_gen_tokens(n_ctx)
+    r = min(0.9, max(0.05, _env_float("XLLAMA_GEN_RESERVE_RATIO", 0.15)))
+    base = max(512, int(n_ctx * r))
+    if _RECENT_GEN:
+        base = max(base, int(max(_RECENT_GEN) * 1.5))
+    return min(hard, base)
 
 def get_max_prompt_tokens(n_ctx=None) -> int:
     n_ctx = get_n_ctx() if n_ctx is None else max(512, int(n_ctx))
-    return max(256, n_ctx - get_max_gen_tokens(n_ctx))
-
+    return max(256, n_ctx - get_gen_reserve_tokens(n_ctx))
 
 # ============================================================
 # 2. Token 估算

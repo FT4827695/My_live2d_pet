@@ -541,7 +541,10 @@ class ToolLoopDriver:
             if isinstance(max_results, bool):
                 return None, "参数 'max_results' 必须是1到8之间的整数。"
             try:
-                max_results = int(float(max_results))
+                fv = float(max_results)
+                if not fv.is_integer():
+                    return None, f"参数 'max_results' 必须是整数，当前值为 '{max_results}'。"
+                max_results = int(fv)
             except (ValueError, TypeError):
                 return None, f"参数 'max_results' 必须是1到8之间的整数，当前值为 '{max_results}'。"
             if max_results < 1 or max_results > 8:
@@ -833,11 +836,15 @@ class ToolLoopDriver:
                         u, v = px - w / 2.0, py - h / 2.0
                         xs.append(u * c - v * s)
                         ys.append(u * s + v * c)
-                    nw = int(_m.ceil(max(xs)) - _m.floor(min(xs)))
-                    nh = int(_m.ceil(max(ys)) - _m.floor(min(ys)))
+                    minx, miny = _m.floor(min(xs)), _m.floor(min(ys))
+                    nw = int(_m.ceil(max(xs)) - minx)
+                    nh = int(_m.ceil(max(ys)) - miny)
+                    cx, cy = w / 2.0, h / 2.0
+                    nx, ny = -minx, -miny
                 else:
                     nw, nh = round(w), round(h)
-                cx, cy, nx, ny = w / 2.0, h / 2.0, nw / 2.0, nh / 2.0
+                    cx, cy = w / 2.0, h / 2.0
+                    nx, ny = nw / 2.0, nh / 2.0
                 prev = cur_map
                 if prev is None:
                     cur_map = None

@@ -57,13 +57,14 @@ class ModelSettings:
     DEFAULTS: Dict[str, Any] = {
         "ctx": 8192,
         "kv_cache": "q8_0",
+        "cache_reuse": 128,
+        "batch_size": 512,        
         "temperature": 0.7,
         "vram_extra_mb": 0,
         "enable_thinking": False,
         "mtp": 0,
         "voice_enabled": True,
         "voice_shortcut": "wheel",
-        "mixed_kv_ratio": 0.99,
         "repeat_penalty": 1.0,
         "presence_penalty": 0.0,
         "top_k": 40,
@@ -105,6 +106,18 @@ class ModelSettings:
         kv_cache = str(
             self.data.get("kv_cache", self.DEFAULTS["kv_cache"])
         ).strip().lower()
+        try:
+            cache_reuse = int(self.data.get("cache_reuse", self.DEFAULTS["cache_reuse"]))
+        except Exception:
+            cache_reuse = self.DEFAULTS["cache_reuse"]
+        os.environ["XLLAMA_CACHE_REUSE"] = str(max(0, cache_reuse))
+
+        try:
+            batch_size = int(self.data.get("batch_size", self.DEFAULTS["batch_size"]))
+        except Exception:
+            batch_size = self.DEFAULTS["batch_size"]
+        os.environ["XLLAMA_BATCH"] = str(batch_size)
+        
         try:
             temperature = float(
                 self.data.get("temperature", self.DEFAULTS["temperature"])
@@ -148,14 +161,6 @@ class ModelSettings:
         else:
             os.environ["XLLAMA_SPEC_MODE"] = "off"
             os.environ["XLLAMA_SPEC_DRAFT"] = "1"
-
-        try:
-            mixed_kv_ratio = float(
-                self.data.get("mixed_kv_ratio", self.DEFAULTS["mixed_kv_ratio"])
-            )
-        except Exception:
-            mixed_kv_ratio = self.DEFAULTS["mixed_kv_ratio"]
-        os.environ["XLLAMA_MIXED_KV_RATIO"] = str(mixed_kv_ratio)
 
         def _f(key, default):
             try:
